@@ -17,7 +17,7 @@
 
 | 目录 | 平台 | 形态与定位方式 | 当前适配版本 | 状态 |
 | --- | --- | --- | --- | --- |
-| [`satfix-win/`](satfix-win/) | **Windows (x64)** | [Stellaris Launcher](https://github.com/Yidhar/stellaris-launcher) 合规 DLL 插件；硬编码 RVA + 16 字节序言签名校验 | **Cygnus v4.6.0**（`0x6AF6BDEC`，插件 `v0.5.0`） | 主力维护、实机验证 |
+| [`satfix-win/`](satfix-win/) | **Windows (x64)** | [Stellaris Launcher](https://github.com/Yidhar/stellaris-launcher) 合规 DLL 插件；硬编码 RVA + 16 字节序言签名校验 | **Corona Borealis v4.6.1**（`0x6B07CC2B`，插件 `v0.5.2`） | 主力维护、实机验证 |
 | [`satfix/`](satfix/) | **Linux (x86-64)** | `LD_PRELOAD` 共享库（`sat_guard.so`）；按 mangled 符号名 `dlsym` / ELF 符号表定位 | Cygnus v4.5.2（`32709cf254...`） | 基础实现，滞后于 Windows 侧 |
 | [`hooklib/`](hooklib/) | **Linux (x86-64)** | 零依赖单头文件内联 hook 库 `shk.hpp` | 通用 ELF x86-64 | Linux 侧底层依赖 |
 
@@ -31,12 +31,10 @@
 
 | 平台 | 已装目标 | EXACT | INPUT_GUARD | OBSERVE | 备注 |
 | --- | :---: | :---: | :---: | :---: | --- |
-| **Windows (`v0.5.0`)** | **19**（+6 辅助函数） | 9\* | 1 | 9 | `cfx_get_rounded64` 因 MSVC COMDAT 折叠与 `cfx_get_rounded` 共用同一钩子；`cfx_safe_sqrt_int` 经证实 Windows 侧不生成该重载 |
+| **Windows (`v0.5.2`)** | **19**（+7 辅助函数） | 9 | 1 | 9 | `cfx_get_rounded64` 因 MSVC COMDAT 折叠与 `cfx_get_rounded` 共用同一钩子；`cfx_safe_sqrt_int` 经证实 Windows 侧不生成该重载 |
 | **Linux (`v4.5.2`)** | **19**（+6 辅助函数 + ImGui 调试窗） | 8 | 2 | 9 | 尚未同步 Windows 侧新增的 `damage_per_day`、`ship_size_max_hp`、船级表重算及 4.6.0 适配 |
 
-> \* **4.6.0 主动安全闸**：Windows `v0.5.0` 中有两处为防止版本升级误改而主动收紧的设计：
-> 1. `ship_size_max_hp`（策略标为 `kExact`）依赖的 `CShipSize + 0x6b8` 偏移在 4.6.0 上尚未完成活体复核，当前版本暂仅记录 EVENT、暂停回写；
-> 2. 4.6.0 将脚本变量底层改为 token 键控哈希表，`var_multiply` / `var_add` 的旧四步读回链已停用，当前仅计数。
+> Windows `v0.5.2` 已完成 4.6.1 重定位：26 个 RVA（19 个钩子 + 7 个辅助函数）、三个船级修正表与 ModifierType 元数据指针均已更新；`ship_size_max_hp` 的 `+0x6f0` 和 token 键控变量链在 4.6.1 实机上复核通过。Linux 侧仍停留在 4.5.2。
 
 详细目标清单与地址见 [`satfix-win/README.md`](satfix-win/README.md) 与 [`satfix/README.md`](satfix/README.md)。
 

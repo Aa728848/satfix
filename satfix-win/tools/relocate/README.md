@@ -1,6 +1,6 @@
 # tools/relocate —— 游戏更新后的地址重定位工具链
 
-当 Stellaris 发布新版本、`python tools\gen_targets_win.py --check` 报告 PE 时间戳或序言签名漂移时，使用本目录脚本将全部 25 个目标（19 个钩子 + 6 个辅助函数）在新版 `stellaris.exe` 中重新对准并核验。
+当 Stellaris 发布新版本、`python tools\gen_targets_win.py --check` 报告 PE 时间戳或序言签名漂移时，使用本目录脚本将全部 26 个目标（19 个钩子 + 7 个辅助函数）在新版 `stellaris.exe` 中重新对准并核验。
 
 ---
 
@@ -8,6 +8,7 @@
 
 - **小版本更新（如 4.5.2 → 4.5.3）**：绝大多数函数体未改，主流程走「提取旧字节 → 掩码字节扫描 → `.pdata` 复核 → 指令形状/调用点补漏 → Ghidra 反编译交叉核对」。
 - **内容大版本更新（如 4.5.3 → 4.6.0）**：约一半函数因逻辑或布局变更无法直接字节命中；先用掩码扫描捞回不变的那批，其余目标使用 **`locate46.py`**，按 `AGENTS.md` 标准流程结合**新版 Linux 反编译**（提取最新 ModifierType 枚举、独占串、常量与调用者关系）在 Windows `.text` / `.pdata` 上逐一确证，并同步排查枚举位移、全局表寻址方式与结构偏移变化。
+- **没有旧 exe 的小版本更新（如 4.6.0 → 4.6.1）**：用旧生成头文件的 16 字节序言签名扫新 `.text`，用 `.pdata` 起点/长度和簇平移锁定候选，再以 ModifierType 序列、调用点、函数体常量与数据表 `lea` 目标交叉确证；签名撞车时绝不只看签名。
 
 ---
 
@@ -63,6 +64,6 @@ python satfix-win/tools/relocate/locate46.py linux --name CalcMaxHitPoints --bod
 1. **脚本路径**：脚本头部的 exe、Ghidra 工程与 Linux dump 路径默认指向开发机路径，换机运行前请修改常量或通过 CLI 参数覆写。
 2. **不参与构建**：本目录脚本均不由 `build.ps1` 调用。
 3. **落表与复核要求**：
-   - 脚本只负责产出候选与机器级证据；确认后需将新 RVA 与证据写入 `satfix-win/tools/gen_targets_win.py`（如 4.6.0 使用 `RVA_46` / `EVIDENCE_46` 覆盖表），再运行 `python satfix-win\tools\gen_targets_win.py` 重新生成头文件；
+   - 脚本只负责产出候选与机器级证据；确认后需将新 RVA 与证据写入 `satfix-win/tools/gen_targets_win.py`（4.6.0 使用 `RVA_46` / `EVIDENCE_46`，4.6.1 叠加 `RVA_461` / `EVIDENCE_461`），再运行 `python satfix-win\tools\gen_targets_win.py` 重新生成头文件；
    - **除了函数地址，大版本还必须逐项复核**：`ModifierType` 枚举编号、元数据表寻址方式（静态表 vs 指针间接寻址）、舰船等级修正表 RVA 与项数、以及所有硬编码结构偏移（未完成活体复核的偏移必须先关闭回写开关）；
    - 全部目标必须经调用点核对 ABI，并完成实机 `stl launch` 装载与 `首次调用` 验证。

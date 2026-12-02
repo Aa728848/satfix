@@ -728,6 +728,148 @@ EVIDENCE_46: dict[str, str] = {
         "mov r15,qword ptr [rip+0x1BE8F85]（指针变量 RVA 0x2A29CF0，静态映像里为 0，启动后才填），随后 "
         "imul rcx,rax,0xb0 + mov eax,[rcx+r15+0xa8] + shr eax,5 + test al,1。插件侧已改为运行时解引用该指针。",
 }
+
+# ---------------------------------------------------------------------------
+# 4.6.1 重定位（2026-12：Corona Borealis v4.6.1，exe build 0x6B07CC2B）
+#
+# 这是 4.6 的小版本补丁，没有新的 Linux 符号转储，也没有保留 4.6.0 的 exe。
+# 因此不能再做「旧机器码掩码扫描」；改用旧生成头文件里的 16 字节序言签名做
+# 全 .text 扫描，再用 .pdata 起点/长度、函数体指纹和调用点交叉确证。
+#
+# 结果高度一致：代码按区块整体平移，且各目标的函数长度与 4.6.0 逐项相同。
+#   CFixedPoint 簇             +0x7700
+#   变量效果簇                 +0x3C80
+#   NShipUtil / 军力簇         +0x1940
+#   ShipSize / ModifierValue   +0x1AB0
+#   外交权重                   +0x15F0
+#   变量 helper 簇             +0x16A0
+#   NShipUtil 前段 / cvars_get +0x980 / +0x7B0
+#   数据段（三个船级表 + ModifierType 元数据指针）统一 +0xC030
+#
+# 注意：下面的签名并非都全库唯一（hull/shield/armor 共享序言，damage 等也有
+# 同形序言）。每个地址的确认依据写在 EVIDENCE_461 里，不能只看签名。
+# ---------------------------------------------------------------------------
+RVA_461: dict[str, int] = {
+    "cfx_get_rounded":        0x01D06B60,
+    "cfx_to_fp15":            0x01D06A60,
+    "cfx_get_rounded_fp15":   0x01D06AC0,
+    "cfx_round_to":           0x01D06BA0,
+    "cfx_atan2":              0x01D06CC0,
+    "cfx_sqrt":               0x01D03390,
+    "cfx_safe_sqrt":          0x01D06FF0,
+    "apply_mul_cfx":          0x00402F70,
+    "apply_mul_fp15":         0x004030B0,
+    "var_multiply":           0x018ECAC0,
+    "var_add":                0x018EC050,
+    "mpe15":                  0x00BAFA70,
+    "mpe7":                   0x00BAFBE0,
+    "hull_max":               0x00BB63A0,
+    "shield_max":             0x00BB6C20,
+    "armor_max":              0x00BB7610,
+    "damage_per_day":         0x00BB96B0,
+    "diplo_weight":           0x00918190,
+    "ship_size_max_hp":       0x00E44110,
+    "access_var_pointer":     0x00B02250,
+    "cvars_get":              0x002963C0,
+    "cvars_set":              0x0088E900,
+    "cfp_getvalue":           0x003E4670,
+    "cvars_findget":          0x0088E7C0,
+    "ship_size_of":           0x003AF400,
+    "modifier_value":         0x00E427F0,
+}
+
+EVIDENCE_461: dict[str, str] = {
+    "cfx_get_rounded":
+        "【4.6.1 重定位】旧 0x01CFF460 + 0x7700 -> 0x01D06B60。16 字节序言在 .text 唯一命中；"
+        "叶子函数无 .pdata（预期）；函数体仍是 x±0xC350 后 /0x186A0 的同一实现。",
+    "cfx_to_fp15":
+        "【4.6.1 重定位】旧 0x01CFF360 + 0x7700 -> 0x01D06A60。16 字节序言唯一命中；"
+        "体内仍有 0x29F16B11C6D1E109、0xC3500000、左移 15 等 CFixedPoint->fp15 归约常量。",
+    "cfx_get_rounded_fp15":
+        "【4.6.1 重定位】旧 0x01CFF3C0 + 0x7700 -> 0x01D06AC0。序言唯一命中；叶子函数；"
+        "与 cfx_to_fp15 的间距仍是 0x60，与 cfx_get_rounded 的间距仍是 0xA0，簇内相对布局不变。",
+    "cfx_round_to":
+        "【4.6.1 重定位】旧 0x01CFF4A0 + 0x7700 -> 0x01D06BA0。该序言在 .text 有 25 处，"
+        "不能只靠签名；候选地址的 .pdata 长度为 282，与 4.6.0 完全相同，且位于已确证的 "
+        "cfx_to_fp15/get_rounded_fp15/get_rounded 簇之后，簇平移一致。",
+    "cfx_atan2":
+        "【4.6.1 重定位】旧 0x01CFF5C0 + 0x7700 -> 0x01D06CC0。序言唯一命中；.pdata 仍是 "
+        "8 / 543 / 9 / 250 = 810 字节四块，分块形状与 4.6.0 逐块相同。",
+    "cfx_sqrt":
+        "【4.6.1 重定位】旧 0x01CFBC90 + 0x7700 -> 0x01D03390。序言唯一命中；.pdata 起点长度 686，"
+        "与 4.6.0 相同；体内仍有牛顿迭代与 0xB504F333 平方安全界。",
+    "cfx_safe_sqrt":
+        "【4.6.1 重定位】旧 0x01CFF8F0 + 0x7700 -> 0x01D06FF0。该序言有 7 处同形函数；只有本候选 "
+        "同时满足 .pdata 长度 573 与簇平移 +0x7700，且体内 call 0x01D03390（已确证的 Sqrt）。",
+    "apply_mul_cfx":
+        "【4.6.1 重定位】旧 0x004025F0 + 0x980 -> 0x00402F70。序言唯一命中；.pdata 仍是 "
+        "76 + 88 + 153 = 317 字节三块。调用者法仍成立：0x0080D8C0 的 .pdata 长度 3468，"
+        "在 0x0080E481 / 0x0080E50F 两次 call 本函数，与 4.6.0 的 CalcStarbaseCapacity 路径同形。",
+    "apply_mul_fp15":
+        "【4.6.1 重定位】旧 0x00402730 + 0x980 -> 0x004030B0。序言唯一命中；.pdata 单块 222 字节，"
+        "与 4.6.0 相同；与 apply_mul_cfx 紧邻，顺序不变；体内仍内联 CFixedPoint->fp15 归约。",
+    "var_multiply":
+        "【4.6.1 重定位】旧 0x018E8E40 + 0x3C80 -> 0x018ECAC0。序言有 5 处同形；本候选 .pdata 长度 683 "
+        "与 4.6.0 相同，并同时 call 0x00B02250（AccessVariablePointer）、0x0088E7C0（FindGet）、"
+        "0x003E4670（GetValue）、0x0088E900（SetVariable）—— 与 4.6 token 链逐项对上。"
+        "体内 token/控制位偏移仍是 this+0xC0 / +0xE8 / +0x298。",
+    "var_add":
+        "【4.6.1 重定位】旧 0x018E83D0 + 0x3C80 -> 0x018EC050。序言有 5 处同形；本候选 .pdata 长度 233 "
+        "与 4.6.0 相同，调用 0x00B02250 / 0x0088E7C0 / 0x003E4670 / 0x0088E900，写回点是 "
+        "0x018EC113 的 add r8,[rdi]（纯加法），与乘法版区分明确。",
+    "hull_max":
+        "【4.6.1 重定位】旧 0x00BB4A60 + 0x1940 -> 0x00BB63A0。三上限共享序言（19 处），本候选靠 "
+        ".pdata 长度 2171 与 ModifierType 序列 0x20/0x21 唯一确定；体内 movzx [design+0x468]，"
+        "船级表 lea 0x00BB684D -> 0x2A37CD4，并 call ship_size_of 0x003AF400 / modifier_value 0x00E427F0。",
+    "shield_max":
+        "【4.6.1 重定位】旧 0x00BB52E0 + 0x1940 -> 0x00BB6C20。三上限共享序言，本候选靠 .pdata 长度 2535、"
+        "ModifierType 0x30/0x31 与条件船级对 0x1D4/0x1D5 唯一确定；船级表 lea 0x00BB708C -> 0x2A37D4C。",
+    "armor_max":
+        "【4.6.1 重定位】旧 0x00BB5CD0 + 0x1940 -> 0x00BB7610。三上限共享序言，本候选靠 .pdata 长度 2295、"
+        "ModifierType 0x26/0x27 与条件船级对 0x1D2/0x1D3 唯一确定；船级表 lea 0x00BB7ABE -> 0x2A37D10。",
+    "damage_per_day":
+        "【4.6.1 重定位】旧 0x00BB7D70 + 0x1940 -> 0x00BB96B0。序言有 136 处同形，本候选靠 .pdata 长度 3721、"
+        "紧跟三上限函数、以及完整的 ModifierType 序列 0x3C / 0x43 / 0x170 / 0x44 / 0x1DF / 0x1DE / 0x23F "
+        "唯一确定（7/7，按 r9d 同序喂给 GetModifierValue）。",
+    "diplo_weight":
+        "【4.6.1 重定位】旧 0x00916BA0 + 0x15F0 -> 0x00918190。序言唯一命中；.pdata 仍是 "
+        "43 + 74 + 524 + 5 + 20 = 666 字节五块，与 4.6.0 逐块相同。",
+    "mpe15":
+        "【4.6.1 重定位】旧 0x00BAE130 + 0x1940 -> 0x00BAFA70。该序言有两处同形（mpe15/mpe7）；"
+        "本候选 .pdata 长度 356 与 mpe15 记录一致，体内为 <<15 / >>15（fp15 编码），并 call 0x00BAFD40。",
+    "mpe7":
+        "【4.6.1 重定位】旧 0x00BAE2A0 + 0x1940 -> 0x00BAFBE0。同族第二处；.pdata 长度 341 与 mpe7 "
+        "记录一致，体内为 <<7 / >>7（fp7 编码），并 call 0x00BAFE10。",
+    "ship_size_max_hp":
+        "【4.6.1 重定位】旧 0x00E42660 + 0x1AB0 -> 0x00E44110。序言有 340 处同形，但本候选的 .pdata "
+        "长度 2172 与 4.6.0 完全相同；体内两条报错串 xref 落在本函数（0x00E444BE `use_ai_design_role_from: "
+        "invalid ship size`、0x00E4469A `invalid component set`）；直接调用点 3 个：0x002B2368 / "
+        "0x002B2632 / 0x00E45228，与 4.6.0 的三调用点结构一致。",
+    "access_var_pointer":
+        "【4.6.1 重定位】旧 0x00B00910 + 0x1940 -> 0x00B02250。该序言有 3 处同形；本候选 .pdata 长度 234 "
+        "与 4.6.0 相同，且是 var_multiply/var_add 的首个 helper 调用目标，身份由调用点反向确证。",
+    "cvars_get":
+        "【4.6.1 重定位】旧 0x00295C10 + 0x7B0 -> 0x002963C0。序言有 38 处同形；本候选 .pdata 长度 217 "
+        "与 4.6.0 相同，体内仍是 call 0x01CFDAB0 算哈希、按 (hash&mask)*0x40 + [this+8] 定桶、"
+        "call 0x021E5D70 比较 CString。该 helper 当前只验签、不参与变量链。",
+    "cvars_set":
+        "【4.6.1 重定位】旧 0x0088D260 + 0x16A0 -> 0x0088E900。序言唯一命中；.pdata 长度 97 与 4.6.0 相同；"
+        "仍由 var_multiply/var_add 的末位写回点调用。",
+    "cfp_getvalue":
+        "【4.6.1 重定位】旧 0x003E3CF0 + 0x980 -> 0x003E4670。序言唯一命中；.pdata 长度 2077 与 4.6.0 相同；"
+        "仍由 var_multiply/var_add 以 this+0x298 调用。",
+    "cvars_findget":
+        "【4.6.1 重定位】旧 0x0088D120 + 0x16A0 -> 0x0088E7C0。序言唯一命中；.pdata 长度 166；"
+        "var_multiply/var_add 的读值 call 均指向本地址，与 cvars_set 0x0088E900 相距 0x140，与旧版相同。",
+    "ship_size_of":
+        "【4.6.1 重定位】旧 0x003AEA80 + 0x980 -> 0x003AF400。该序言有 5 处同形；本候选 .pdata 长度 69 "
+        "与 4.6.0 相同，且被 hull/shield/armor 三处重算链共同调用，身份由调用点反向确证。",
+    "modifier_value":
+        "【4.6.1 重定位】旧 0x00E40D40 + 0x1AB0 -> 0x00E427F0。序言不唯一；身份由三上限函数与 damage 的调用点"
+        "（0x00BB6845 / 0x00BB7084 / 0x00BB7AB6 等）以及 .pdata 长度 312 共同确证。体内 0x00E42814 的 "
+        "mov r15,[rip+0x1BF3505] 指向新的元数据指针变量 RVA 0x2A35D20（旧 0x2A29CF0 + 0xC030），"
+        "随后仍是 type*0xB0 + 0xA8 的位掩码查表。",
+}
 UNRESOLVED: list[tuple[str, str, str]] = [
     ("cfx_safe_sqrt_int", "CFixedPoint::SafeSqrt(long long)  —— **已判定：Windows 侧无对应代码，非缺口**",
      "**结论（有证据，不是推测）**：MSVC 不生成这个重载，所以 Linux 那条 INPUT_GUARD 在 Windows 上没有可挂的对象。"
@@ -960,7 +1102,8 @@ def build(exe: Path) -> str:
     rows = []
     for key, desc, rva, strat, ev in CONFIRMED:
         rva = RVA_46.get(key, rva)
-        ev = EVIDENCE_46.get(key, "") + ev
+        rva = RVA_461.get(key, rva)
+        ev = EVIDENCE_461.get(key, "") + EVIDENCE_46.get(key, "") + ev
         sig = read_sig(pe, rva)
         arrays.append(f"inline const uint8_t kSig_{key}[SATFIX_WIN_SIG_LEN] = "
                       f"{{ {c_bytes(sig)} }};")
@@ -974,7 +1117,8 @@ def build(exe: Path) -> str:
     helper_rows = []
     for key, desc, rva, ev in HELPERS:
         rva = RVA_46.get(key, rva)
-        ev = EVIDENCE_46.get(key, "") + ev
+        rva = RVA_461.get(key, rva)
+        ev = EVIDENCE_461.get(key, "") + EVIDENCE_46.get(key, "") + ev
         sig = read_sig(pe, rva)
         arrays.append(f"inline const uint8_t kSig_{key}[SATFIX_WIN_SIG_LEN] = "
                       f"{{ {c_bytes(sig)} }};")
@@ -1046,6 +1190,24 @@ def cmd_check(exe: Path, header: Path) -> int:
             bad += 1
         else:
             print(f"  {key}: RVA 0x{rva:08x} 签名一致（{len(want)} 字节）")
+
+    # 辅助函数行没有策略字段，单独校验，避免 --check 漏掉 helpers。
+    for mm in re.finditer(
+        r'\{\s*"(\w+)",\s*"[^"]*",\s*0x([0-9a-f]+)u,\s*kSig_(\w+),\s*"', text
+    ):
+        key, rva_hex, signame = mm.group(1), mm.group(2), mm.group(3)
+        rva = int(rva_hex, 16)
+        want = sigs.get(signame)
+        if want is None:
+            print(f"  helper {key}: 找不到签名数组 kSig_{signame}")
+            bad += 1
+            continue
+        got = read_sig(pe, rva, len(want))
+        if got != want:
+            print(f"  helper {key}: RVA 0x{rva:08x} 的序言签名不匹配")
+            bad += 1
+        else:
+            print(f"  helper {key}: RVA 0x{rva:08x} 签名一致（{len(want)} 字节）")
 
     if bad:
         print(f"\n{bad} 个目标不再匹配 -> 游戏更新后必须重新确证。")

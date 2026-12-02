@@ -12,6 +12,52 @@
 
 ---
 
+## v0.5.2
+
+适配 **Stellaris Corona Borealis v4.6.1 (25d2)**（`stellaris.exe` 构建时间戳 `0x6B07CC2B`）。这是 4.6 的小版本补丁；Windows 侧全部 19 个钩子与 7 个辅助函数已重新落位，仍是回写模式。
+
+### 1. 26 个 RVA 全部重定位
+
+这次没有 4.6.1 的 Linux 符号转储，也没有保留 4.6.0 的 exe，因此不能沿用旧的“掩码字节扫描”。改用生成头文件里的 16 字节序言签名做全 `.text` 扫描，再用 `.pdata` 起点/长度、函数体指纹与调用点交叉确证：
+
+- CFixedPoint 簇整体 `+0x7700`；
+- 变量效果簇 `+0x3C80`；
+- NShipUtil / 军力簇 `+0x1940`；
+- ShipSize / ModifierValue `+0x1AB0`；
+- 外交权重 `+0x15F0`，变量 helper 簇 `+0x16A0`；
+- 函数序言不唯一的目标（三个上限函数、伤害、RoundTo、SafeSqrt 等）逐个用 `.pdata` 长度、ModifierType 序列、调用者或函数体特征区分。
+
+证据写在 `tools/gen_targets_win.py` 的 `RVA_461` / `EVIDENCE_461`，未改动历史 4.6.0 覆盖表。
+
+### 2. 数据段常量同步
+
+三个船级修正表与 ModifierType 元数据指针统一 `+0xC030`：
+
+- `hull` `0x2A37CD4`、`armor` `0x2A37D10`、`shield` `0x2A37D4C`；
+- ModifierType 元数据指针 `0x2A35D20`（旧 `0x2A29CF0`）。
+
+三个上限函数中的 `design+0x468` 船级索引与 `[table+class*4]` 取法未变；伤害函数的 ModifierType 序列 `0x3C / 0x43 / 0x170 / 0x44 / 0x1DF / 0x1DE / 0x23F` 也按原序全部命中。
+
+### 3. 实机复核
+
+影子模式在 4.6.1 实机启动并加载存档：
+
+- `共装上 19/19 个钩子（跳过 0）`，辅助函数签名 `7/7`；
+- `CShipSize::PostReadInit` 调用 320 次，`CalcMaxHitPoints` / 护盾 / 装甲 / 伤害 / 外交权重 / 变量链均有首次调用；
+- HULLSCAN 在多个 `CShipSize` 对象上仍于 `+0x6F0` 读到 `10000000`、`20000000`、`30000000`、`240000000`、`480000000` 等已知脚本船体基础值，确认 4.6.1 无需改偏移；
+- 运行期间无崩溃、无目标跳过。
+
+该测试存档没有制造真实溢出，因此 `EVENT` 回写路径未被触发；`cfx_to_fp15`、`apply_mul_fp15`、`RoundTo`、`mpe15`、`var_multiply` 等路径也未在这局执行。它们的地址由签名、`.pdata`、调用点与函数体静态确证，回写算术由离线对拍覆盖，但尚无 4.6.1 的实机 EVENT 样本。
+
+本次验证不依赖 `stellaris-mcp`，使用 Stellaris Launcher 的 `stl launch --continue` 与插件自身日志。
+
+### 4. 构建
+
+- 回写模式构建通过 `test_winhook`、`test_stl_fix_win`（58 项）、`test_load_plugin` 与发布包 24 项合规检查；
+- 生成头文件时间戳为 `0x6B07CC2B`，19/19 目标签名自检通过。
+
+---
+
 ## v0.5.1
 
 在 v0.5.0（Cygnus 4.6.0 / `0x6AF6BDEC`）基础上处理两处「主动降级」，并修一个启动器报错；仍是回写模式。

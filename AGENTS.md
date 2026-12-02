@@ -12,12 +12,13 @@
 
 | 目录 | 平台 | 形态 | 当前适配 |
 | --- | --- | --- | --- |
-| `satfix-win/` | Windows | Stellaris Launcher 插件 DLL（`satfix.dll`），靠硬编码 RVA + 序言签名定位 | **Cygnus v4.6.0**（build `0x6AF6BDEC`，插件 `v0.5.0`） |
+| `satfix-win/` | Windows | Stellaris Launcher 插件 DLL（`satfix.dll`），靠硬编码 RVA + 序言签名定位 | **Corona Borealis v4.6.1**（build `0x6B07CC2B`，插件 `v0.5.2`） |
 | `satfix/` | Linux | `LD_PRELOAD` 共享库（`sat_guard.so`），靠 `dlsym` + 符号名定位 | Cygnus v4.5.2（尚未同步 4.6.0 与部分新目标） |
 | `hooklib/` | Linux 共用 | Linux 侧的 hook 引擎（`shk.hpp`）；Windows 侧是自带的 `winhook.hpp` | — |
 
 历史构建时间戳参考：
-- **v4.6.0**：`0x6AF6BDEC`（当前主力，`satfix-win/src/satfix_targets_win.generated.hpp` 指向此构建）
+- **v4.6.1**：`0x6B07CC2B`（当前主力，`satfix-win/src/satfix_targets_win.generated.hpp` 指向此构建）
+- **v4.6.0**：`0x6AF6BDEC`（历史基线）
 - **v4.5.3**：`0x6AE49C1B`
 - **v4.5.2**：`0x6ABEAA3F`
 
@@ -84,7 +85,7 @@ dump 格式（两份一致，`// ==== <name> End ====` 分隔）：
    - 游戏小版本更新优先走 `tools/relocate/` 的**掩码字节比对**（旧版机器码通配 rel32/disp32 后扫新 `.text`）；大版本形变目标改用 `tools/relocate/locate46.py` 走上述指纹法。
 4. **【必做】核对 ABI —— 看调用点，不是看函数体**（见 §2）。
 5. 把结论更新到 `satfix-win/tools/gen_targets_win.py`：
-   - 历史 4.5.3 表为 `CONFIRMED` / `HELPERS`，4.6.0 采用 `RVA_46` / `EVIDENCE_46` 覆盖表；序言签名由脚本从目标 exe 现读，禁止手写；
+   - 历史 4.5.3 表为 `CONFIRMED` / `HELPERS`，4.6.0 采用 `RVA_46` / `EVIDENCE_46` 覆盖表，4.6.1 再叠加 `RVA_461` / `EVIDENCE_461`；序言签名由脚本从目标 exe 现读，禁止手写；
    - 运行 `python satfix-win\tools\gen_targets_win.py` 重新生成 `src/satfix_targets_win.generated.hpp`。
 
 ### 定位手段（按实战效果排序）
@@ -212,7 +213,7 @@ cd satfix
 | `kObserve` | 只判定「是否进入危险域」，只记日志 |
 | `kDisabled` | 地址已确证但 ABI 未确认：安全拒绝安装 |
 
-当前 Windows 分布：**EXACT 9 / INPUT_GUARD 1 / OBSERVE 9**（合计 19；另注意 4.6.0 下 `ship_size_max_hp` 虽标 `kExact` 但受 `kShipSizeWriteEnabled = false` 保护暂不回写）。
+当前 Windows 分布：**EXACT 9 / INPUT_GUARD 1 / OBSERVE 9**（合计 19；`ship_size_max_hp` 的 4.6.1 `+0x6f0` 已复测，`kShipSizeWriteEnabled = true`，仍只对负值回写）。
 **策略统计一律以 `satfix-win/src/satfix_targets_win.generated.hpp` 为准**，核对命令：
 
 ```powershell
@@ -246,7 +247,7 @@ Windows 日志上限 `SATFIX_MAX_LOGS = 20000` 行，使用 `SRWLOCK` + 单次�
 
 | 文件 | 作用 |
 | --- | --- |
-| `satfix-win/tools/gen_targets_win.py` | **Windows 目标、RVA（含 `RVA_46` 覆盖表）与证据的唯一权威来源** |
+| `satfix-win/tools/gen_targets_win.py` | **Windows 目标、RVA（含 `RVA_46` / `RVA_461` 覆盖表）与证据的唯一权威来源** |
 | `satfix-win/src/satfix_targets_win.generated.hpp` | 由 `gen_targets_win.py` 生成的头文件 —— **禁止手改** |
 | `satfix-win/plugin/stl-plugin.json` | **版本号 `version` 与适配时间戳清单的唯一来源**（`build.ps1` 和 `package_release.ps1` 均从此读版本） |
 | `satfix-win/RELEASE_NOTES.md` | **GitHub Release 发布说明的唯一来源**，被 `package_release.ps1` 按 `## v<version>` 正则解析 —— **严禁破坏标题格式** |

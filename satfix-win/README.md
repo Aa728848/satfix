@@ -2,9 +2,9 @@
 
 `satfix` 的 Windows x64 实现，遵循 [Stellaris Launcher 插件手册 v2](https://github.com/Yidhar/stellaris-launcher/blob/main/docs/PLUGIN_HANDBOOK.zh-CN.md) 构建。
 
-- **当前插件版本**：`v0.5.0`（`satfix — Fixed-Point Overflow Guard`）
-- **当前适配游戏**：**Stellaris Cygnus v4.6.0**（`stellaris.exe` PE 时间戳 `0x6AF6BDEC`）
-- **Hook 覆盖**：**19 个已确证目标**（EXACT 9 / INPUT_GUARD 1 / OBSERVE 9）+ **6 个辅助函数**；全部通过汇编转发桩安装，确保零寄存器破坏。
+- **当前插件版本**：`v0.5.2`（`satfix — Fixed-Point Overflow Guard`）
+- **当前适配游戏**：**Stellaris Corona Borealis v4.6.1 (25d2)**（`stellaris.exe` PE 时间戳 `0x6B07CC2B`）
+- **Hook 覆盖**：**19 个已确证目标**（EXACT 9 / INPUT_GUARD 1 / OBSERVE 9）+ **7 个辅助函数**；全部通过汇编转发桩安装，确保零寄存器破坏。
 
 > 历史逆向定位证据、6 次 ABI / 偏移踩坑复盘、LTCG 寄存器保全事故分析以及 4.5.2 → 4.5.3 → 4.6.0 演进详情已独立归档至 [`docs/ENGINEERING_NOTES.md`](docs/ENGINEERING_NOTES.md)，本文档聚焦当前版本的架构、行为与操作说明。
 
@@ -16,7 +16,7 @@
 | --- | --- |
 | `src/sat_guard_win.cpp` | 插件本体：`DllMain`、日志系统、配置热重载、主线程泵、19 个 detour、活体探针 |
 | `src/detour_stubs.asm` | 19 个钩子的 MASM64 寄存器保全转发桩（应对 MSVC `/GL` LTCG 破坏集契约） |
-| `src/satfix_targets_win.generated.hpp` | **自动生成，勿手改**；包含当前构建的 PE 时间戳、19+6 组 RVA 与 16 字节序言签名 |
+| `src/satfix_targets_win.generated.hpp` | **自动生成，勿手改**；包含当前构建的 PE 时间戳、19+7 组 RVA 与 16 字节序言签名 |
 | `winhook.hpp` | Windows x64 hook 引擎（5 字节 `E9 rel32` → relay → 蹦床，含 rel8→rel32 加宽与线程挂起原子补丁） |
 | `satfix128.hpp` | 128 位中间量算术（基于 `<intrin.h>` 的 `_umul128`/`_mul128`/`_udiv128` + 自写长除，替代 GCC `__int128`） |
 | `stl_fix_win.hpp` | 定点饱和参考实现（`CFixedPoint` 十进制与 `fpml` 二进制方言，无外部依赖） |
@@ -71,50 +71,51 @@ Windows 版 `stellaris.exe` 无 PDB 且不导出 C++ 游戏符号，因此采用
 
 ---
 
-## 3. 目标清单（Cygnus v4.6.0 / `0x6AF6BDEC`）
+## 3. 目标清单（Corona Borealis v4.6.1 / `0x6B07CC2B`）
 
-策略分布以 `src/satfix_targets_win.generated.hpp` 为权威：**EXACT 9 / INPUT_GUARD 1 / OBSERVE 9**（合计 19），另有 **6 个辅助函数**。
+策略分布以 `src/satfix_targets_win.generated.hpp` 为权威：**EXACT 9 / INPUT_GUARD 1 / OBSERVE 9**（合计 19），另有 **7 个辅助函数**。
 
 ### 3.1 19 个 Hook 目标
 
-| Key | 目标函数 | 4.6.0 RVA | 策略 | 当前行为与说明 |
+| Key | 目标函数 | 4.6.1 RVA | 策略 | 当前行为与说明 |
 | --- | --- | :---: | :---: | --- |
-| `cfx_get_rounded` | `CFixedPoint::GetRounded() / GetRounded64()` | `0x01CFF460` | EXACT | MSVC COMDAT 折叠共用同一地址；修 `x±50000` 溢出（`INT64_MAX` 原版返负值） |
-| `cfx_to_fp15` | `CFixedPoint::operator fpml<...,15>() const` | `0x01CFF360` | EXACT | ABI `(src=rcx, ret=rdx)`；理论上不会溢出，保留作证明与探针 |
-| `apply_mul_cfx` | `CModifier::ApplyModifierMult(CFixedPoint&, ...)` | `0x004025F0` | EXACT | 修正乘法主出口；复用返回值（实际倍率）做 128 位饱和复算 |
-| `apply_mul_fp15` | `CModifier::ApplyModifierMult(fpml<...,15>&, ...)` | `0x00402730` | EXACT | 同上，乘法在 2^15 编码上执行 |
-| `shield_max` | `NShipUtil::CalcMaxShieldHitPoints` | `0x00BB52E0` | EXACT | 忠实重算 + 「加算溢出塌成 0」封顶到 `INT64_MAX` |
-| `armor_max` | `NShipUtil::CalcMaxArmorHitPoints` | `0x00BB5CD0` | EXACT | 同上，忠实重算 + 塌 0 / 负值封顶 |
-| `hull_max` | `NShipUtil::CalcMaxHitPoints` | `0x00BB4A60` | EXACT | 近似重算（未建模三段条件加法，方向安全）+ 负值封顶 |
-| `damage_per_day` | `NShipUtil::CalcAverageDamagePerDay` | `0x00BB7D70` | EXACT | 舰船详情面板「伤害」负值/越界封顶（**仅影响 UI 显示，不影响实战伤害**） |
-| `ship_size_max_hp` | `CShipSize::PostReadInit()` | `0x00E42660` | EXACT | `max_hitpoints` 源头负值兜底；**4.6.0 偏移已活体复核为 `+0x6f0`，回写已恢复（仅负值触发，正常正值一律不动）** |
-| `cfx_sqrt` | `CFixedPoint::Sqrt() const` | `0x01CFBC90` | INPUT_GUARD | 负输入在原实现会被当作极大无符号数迭代；检测并夹取 |
-| `cfx_safe_sqrt` | `CFixedPoint::SafeSqrt() const` | `0x01CFF8F0` | OBSERVE | 记录负输入；ABI `(src=rcx, out=rdx)` |
-| `cfx_round_to` | `CFixedPoint::RoundTo(CFixedPoint const&)` | `0x01CFF4A0` | OBSERVE | 记录 `divisor==0` 与 `v + divisor/2` 溢出 |
-| `cfx_atan2` | `CFixedPoint::Atan2(...)` | `0x01CFF5C0` | OBSERVE | 记录参数平方越界量级 |
-| `cfx_get_rounded_fp15` | `CFixedPoint::GetRounded(fpml<...,15> const&)` | `0x01CFF3C0` | OBSERVE | ABI `(out=rcx, src=rdx)`；4.6.0 起游戏自身已加入饱和钳位 |
-| `var_multiply` | `CMultiplyVariableEffect::ExecuteActual` | `0x018E8E40` | EXACT | **4.6 token 链已适配：忠实复算并比对；mismatch 即游戏 64 位算错，回写精确饱和值（`v1!=sat` 已证明完备无假阳）** |
-| `var_add` | `CAddVariableEffect::ExecuteActual` | `0x018E83D0` | EXACT | 同上（`cfx::add`），忠实复算 + 回写饱和值 |
-| `diplo_weight` | `CPopJob::CalcDiplomaticWeight` | `0x00916BA0` | OBSERVE | 记录负值或极端越界的外交权重 |
-| `mpe15` | `NCombatRules::CalcMilitaryPowerExponent<15>` | `0x00BAE130` | OBSERVE | 舰队实力指数（fp15），ABI `(out, base, exp)`；记录中间积风险 |
-| `mpe7` | `NCombatRules::CalcMilitaryPowerExponent<7>` | `0x00BAE2A0` | OBSERVE | 舰队实力指数（fp7），同上 |
+| `cfx_get_rounded` | `CFixedPoint::GetRounded() / GetRounded64()` | `0x01D06B60` | EXACT | MSVC COMDAT 折叠共用同一地址；修 `x±50000` 溢出（`INT64_MAX` 原版返负值） |
+| `cfx_to_fp15` | `CFixedPoint::operator fpml<...,15>() const` | `0x01D06A60` | EXACT | ABI `(src=rcx, ret=rdx)`；理论上不会溢出，保留作证明与探针 |
+| `apply_mul_cfx` | `CModifier::ApplyModifierMult(CFixedPoint&, ...)` | `0x00402F70` | EXACT | 修正乘法主出口；复用返回值（实际倍率）做 128 位饱和复算 |
+| `apply_mul_fp15` | `CModifier::ApplyModifierMult(fpml<...,15>&, ...)` | `0x004030B0` | EXACT | 同上，乘法在 2^15 编码上执行 |
+| `shield_max` | `NShipUtil::CalcMaxShieldHitPoints` | `0x00BB6C20` | EXACT | 忠实重算 + 「加算溢出塌成 0」封顶到 `INT64_MAX` |
+| `armor_max` | `NShipUtil::CalcMaxArmorHitPoints` | `0x00BB7610` | EXACT | 同上，忠实重算 + 塌 0 / 负值封顶 |
+| `hull_max` | `NShipUtil::CalcMaxHitPoints` | `0x00BB63A0` | EXACT | 近似重算（未建模三段条件加法，方向安全）+ 负值封顶 |
+| `damage_per_day` | `NShipUtil::CalcAverageDamagePerDay` | `0x00BB96B0` | EXACT | 舰船详情面板「伤害」负值/越界封顶（**仅影响 UI 显示，不影响实战伤害**） |
+| `ship_size_max_hp` | `CShipSize::PostReadInit()` | `0x00E44110` | EXACT | `max_hitpoints` 源头负值兜底；**4.6.1 偏移已活体复核仍为 `+0x6f0`，回写已恢复（仅负值触发，正常正值一律不动）** |
+| `cfx_sqrt` | `CFixedPoint::Sqrt() const` | `0x01D03390` | INPUT_GUARD | 负输入在原实现会被当作极大无符号数迭代；检测并夹取 |
+| `cfx_safe_sqrt` | `CFixedPoint::SafeSqrt() const` | `0x01D06FF0` | OBSERVE | 记录负输入；ABI `(src=rcx, out=rdx)` |
+| `cfx_round_to` | `CFixedPoint::RoundTo(CFixedPoint const&)` | `0x01D06BA0` | OBSERVE | 记录 `divisor==0` 与 `v + divisor/2` 溢出 |
+| `cfx_atan2` | `CFixedPoint::Atan2(...)` | `0x01D06CC0` | OBSERVE | 记录参数平方越界量级 |
+| `cfx_get_rounded_fp15` | `CFixedPoint::GetRounded(fpml<...,15> const&)` | `0x01D06AC0` | OBSERVE | ABI `(out=rcx, src=rdx)`；4.6 起游戏自身已加入饱和钳位 |
+| `var_multiply` | `CMultiplyVariableEffect::ExecuteActual` | `0x018ECAC0` | EXACT | **4.6 token 链已适配：忠实复算并比对；mismatch 即游戏 64 位算错，回写精确饱和值（`v1!=sat` 已证明完备无假阳）** |
+| `var_add` | `CAddVariableEffect::ExecuteActual` | `0x018EC050` | EXACT | 同上（`cfx::add`），忠实复算 + 回写饱和值 |
+| `diplo_weight` | `CPopJob::CalcDiplomaticWeight` | `0x00918190` | OBSERVE | 记录负值或极端越界的外交权重 |
+| `mpe15` | `NCombatRules::CalcMilitaryPowerExponent<15>` | `0x00BAFA70` | OBSERVE | 舰队实力指数（fp15），ABI `(out, base, exp)`；记录中间积风险 |
+| `mpe7` | `NCombatRules::CalcMilitaryPowerExponent<7>` | `0x00BAFBE0` | OBSERVE | 舰队实力指数（fp7），同上 |
 
 > **唯一未定位项 `cfx_safe_sqrt_int`（`CFixedPoint::SafeSqrt(long long)`）**：经 4.5.2 反编译核实，Windows 版 `MTTHModifyNumber` 的 `case 0xf` 直接调用引用版 `SafeSqrt(CFixedPoint const&)` 且自带负值判断，MSVC 不生成整数重载及其 `p * 100000` 溢出点，因此**并非功能缺口**。
 
-### 3.2 6 个辅助函数（只解析地址与验签，不装钩子）
+### 3.2 7 个辅助函数（只解析地址与验签，不装钩子）
 
-| Key | 对应函数 | 4.6.0 RVA | 当前用途 |
+| Key | 对应函数 | 4.6.1 RVA | 当前用途 |
 | --- | --- | :---: | --- |
-| `ship_size_of` | 从 `CBaseDesignImplementation` 取当前成长阶段 `CShipSize*` | `0x003AEA80` | **启用**：三上限重算链第一步（调用前先校验 `design` vtable 落在本映像内） |
-| `modifier_value` | `CShipSize::GetModifierValue(CModifier const&, ModifierType)` | `0x00E40D40` | **启用**：三上限重算链取值原语 |
-| `access_var_pointer` | `AccessVariablePointer` | `0x00B00910` | 暂未调用（4.6.0 第二参由 `CString*` 改为 `uint16` token） |
-| `cvars_get` | `CVariables::GetVariable` | `0x00295C10` | 暂未调用（4.6.0 变量效果链已不再走此函数） |
-| `cvars_set` | `CVariables::SetVariable` | `0x0088D260` | 暂未调用（4.6.0 改为 token 键控写回） |
-| `cfp_getvalue` | `CFixedPointVariableValue::GetValue` | `0x003E3CF0` | 暂未调用（随变量影子复算一并停用） |
+| `ship_size_of` | 从 `CBaseDesignImplementation` 取当前成长阶段 `CShipSize*` | `0x003AF400` | **启用**：三上限重算链第一步（调用前先校验 `design` vtable 落在本映像内） |
+| `modifier_value` | `CShipSize::GetModifierValue(CModifier const&, ModifierType)` | `0x00E427F0` | **启用**：三上限重算链取值原语 |
+| `access_var_pointer` | `AccessVariablePointer` | `0x00B02250` | **启用**：变量 token 链第一步 |
+| `cvars_get` | `CVariables::GetVariable` | `0x002963C0` | 暂未调用（4.6 变量效果链已不再走此函数） |
+| `cvars_set` | `CVariables::SetVariable` | `0x0088E900` | **启用**：变量 token 写回 |
+| `cfp_getvalue` | `CFixedPointVariableValue::GetValue` | `0x003E4670` | **启用**：变量操作数取值 |
+| `cvars_findget` | `CPdxUnorderedMap<CString,CFixedPoint>::FindGet` | `0x0088E7C0` | **启用**：变量 token 读值 |
 
 ---
 
-## 4. 核心修复机制与 4.6.0 适配变化
+## 4. 核心修复机制与 4.6.x 适配变化
 
 ### 4.1 护盾 / 装甲 / 船体上限重算与「塌成 0」修复
 
@@ -128,15 +129,15 @@ factor = add + 100000
 sat    = cfx::mul(base, factor)   // 128 位饱和乘法
 ```
 
-4.6.0 实证常量与表地址（`src/sat_guard_win.cpp`）：
+4.6.1 实证常量与表地址（`src/sat_guard_win.cpp`）：
 
 | 目标 | `design` 偏移 | 加算 / 乘算 type | 条件性船级对 | 舰船等级修正表 RVA（15 项） | `add_carries_value` |
 | --- | :---: | :---: | :---: | :---: | :---: |
-| `hull_max` | `0x10` | `0x20` / `0x21` | — | `0x2A2BCA4` | `false`（值在 `base`） |
-| `armor_max` | `0x70` | `0x26` / `0x27` | `0x1d2` / `0x1d3` | `0x2A2BCE0` | `true`（值在加算项） |
-| `shield_max` | `0x130` | `0x30` / `0x31` | `0x1d4` / `0x1d5` | `0x2A2BD1C` | `true`（值在加算项） |
+| `hull_max` | `0x10` | `0x20` / `0x21` | — | `0x2A37CD4` | `false`（值在 `base`） |
+| `armor_max` | `0x70` | `0x26` / `0x27` | `0x1d2` / `0x1d3` | `0x2A37D10` | `true`（值在加算项） |
+| `shield_max` | `0x130` | `0x30` / `0x31` | `0x1d4` / `0x1d5` | `0x2A37D4C` | `true`（值在加算项） |
 
-此外，4.6.0 的 ModifierType 元数据表改为**运行时指针间接寻址**（指针变量 RVA `0x2A29CF0`，静态映像中为 `0`、启动后由引擎填充），插件在内联扫表时已改为 `safe_read` 动态解引用该指针。
+此外，4.6 起的 ModifierType 元数据表为**运行时指针间接寻址**；4.6.1 的指针变量 RVA 是 `0x2A35D20`（静态映像中为 `0`、启动后由引擎填充，旧 4.6.0 为 `0x2A29CF0`），插件在内联扫表时用 `safe_read` 动态解引用该指针。
 
 **回写闸门与热路径优化**：
 - **早退**：所有回写分支均要求游戏返回值 `v <= 0`；正常舰船 `v > 0` 直接返回，跳过重算与扫表开销。
@@ -147,11 +148,11 @@ sat    = cfx::mul(base, factor)   // 128 位饱和乘法
 
 - **`damage_per_day`**：拦截 `NShipUtil::CalcAverageDamagePerDay` 的 sret 返回槽；伤害总计不可能为负，检出负值或越过上限即封顶为 `INT64_MAX`。经调用图核实，全部 8 个调用者均属 UI/工具提示层，只修正界面显示，不影响战斗伤害结算。
 - **`ship_size_max_hp`**：拦截 `CShipSize::PostReadInit()`，在 mod 加载 `ship_sizes/*.txt` 阶段从源头拦截 `max_hitpoints` 的 wrap 负值（否则污染 `design + 0x10` 后下游重算会产生「同向错」）。
-  - ✅ **4.6.0 偏移已复核**：4.5.3 的 `+0x6b8` 在 4.6.0 已失效。实机对 320 个 `CShipSize` 对象做「已知脚本船体值反扫」，唯一同时命中全部 11 个基础值（`@transport_hp=100` … `@juggernaut_hp=100000`）的槽位是 `+0x6f0`；`+0x6b8` 上是 0/0.75/1.0/1.5 之类小数（别的字段）。源码已改为 `kShipSizeMaxHpOff=0x6f0` 且 `kShipSizeWriteEnabled=true`，回写恢复，仍受「仅负值触发」硬闸门保护。
+  - ✅ **4.6.1 偏移已复核**：4.5.3 的 `+0x6b8` 在 4.6 已失效；4.6.0 定下的 `+0x6f0` 在 4.6.1 影子实机中仍然成立——多个 `CShipSize` 对象在 `+0x6f0` 读到 `10000000`、`20000000`、`30000000`、`240000000`、`480000000` 等脚本基础船体值。源码仍为 `kShipSizeMaxHpOff=0x6f0` 且 `kShipSizeWriteEnabled=true`，受「仅负值触发」硬闸门保护。
 
-### 4.3 4.6.0 变量链已适配 token 键控（检测 + 回写）
+### 4.3 4.6 变量链已适配 token 键控（检测 + 回写）
 
-4.6.0 将脚本变量存储改为 token 键控哈希表：token 内联在效果对象 `this+0xc0`（Windows；Linux 0xb8），经 `AccessVariablePointer(scope, token)` 取容器，再用 `CPdxUnorderedMap::FindGet(容器, token)`（0x0088D120）读值（指针处即 CFixedPoint）、`0x0088D260` 写回；操作数为 `CFixedPointVariableValue::GetValue(this+0x298, scope)`。`access_var_pointer`、`cvars_findget`、`cvars_set`、`cfp_getvalue` 四个 helper 的 RVA 与 ABI 均已由 4.6 Windows 反汇编确证并接入。
+4.6 将脚本变量存储改为 token 键控哈希表：token 内联在效果对象 `this+0xc0`（Windows；Linux 0xb8），经 `AccessVariablePointer(scope, token)` 取容器，再用 `CPdxUnorderedMap::FindGet(容器, token)`（4.6.1 为 `0x0088E7C0`）读值（指针处即 CFixedPoint）、`0x0088E900` 写回；操作数为 `CFixedPointVariableValue::GetValue(this+0x298, scope)`。`access_var_pointer`、`cvars_findget`、`cvars_set`、`cfp_getvalue` 四个 helper 的 RVA 与 ABI 均已由 4.6.1 Windows 反汇编/实际调用点确证并接入。
 
 源码 `kVarShadowSupported = true`：`var_multiply` / `var_add` 现在做**忠实影子复算**（读 v0、操作数 d，调原函数后读回 v1，与 `cfx::add/mul` 比对，不一致记 EVENT）。实机样本 `v0=200000 d=100000 game=300000 sat=300000 一致` 证明读链正确、零崩溃。
 
@@ -273,7 +274,7 @@ python tools\gen_targets_win.py --check
 
 ## 9. 当前已知限制
 
-1. **4.6.0 两项降级已处理**（原 0.5.0 的主动降级）：
+1. **4.6 两项降级已处理**（原 0.5.0 的主动降级）：
    - `ship_size_max_hp`：`CShipSize` 的 `max_hitpoints` 偏移经实机反扫复核为 `+0x6f0`（4.5.3 的 `+0x6b8` 在 4.6.0 已失效），回写已恢复（`kShipSizeWriteEnabled = true`，仅负值触发）；
    - `var_multiply` / `var_add`：4.6 token 键控链已适配，`kVarShadowSupported = true` 恢复忠实复算，`kVarWriteEnabled = true` 回写饱和值；判据 `v1!=sat` 经 800 万组对拍证明完备无假阳（见 §4.3）。
 2. **上限重算建模边界**：

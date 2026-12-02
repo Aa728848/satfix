@@ -1262,9 +1262,14 @@ struct MaxHpRecipe {
 ///   hull   0xBB4F0D `lea rax,[rip+0x1E76D90]` -> 0x2A2BCA4
 ///   armor  0xBB617E `lea rax,[rip+0x1E75B5B]` -> 0x2A2BCE0
 ///   shield 0xBB574C `lea rax,[rip+0x1E765C9]` -> 0x2A2BD1C
-constexpr uint32_t kClassTableShield = 0x2A2BD1Cu;
-constexpr uint32_t kClassTableArmor  = 0x2A2BCE0u;
-constexpr uint32_t kClassTableHull   = 0x2A2BCA4u;
+/// 【4.6.1 重定位】三张表整体 +0xC030；新地址由三上限函数体内的 lea 直接读出：
+///   hull   0xBB684D `lea rax,[rip+0x1E81480]` -> 0x2A37CD4
+///   armor  0xBB7ABE `lea rax,[rip+0x1E8024B]` -> 0x2A37D10
+///   shield 0xBB708C `lea rax,[rip+0x1E80CB9]` -> 0x2A37D4C
+/// 每个函数随后都是 `lea rax,[rax+rbx*4]`，rbx = byte [design+0x468]，索引方式未变。
+constexpr uint32_t kClassTableShield = 0x2A37D4Cu;
+constexpr uint32_t kClassTableArmor  = 0x2A37D10u;
+constexpr uint32_t kClassTableHull   = 0x2A37CD4u;
 /// 舰船等级下标在 design 里的偏移（三个函数都用 0x468）。
 constexpr int64_t kShipClassOff = 0x468;
 
@@ -1367,7 +1372,10 @@ inline bool is_hp_modifier_type(int t) {
 ///     mov eax, dword ptr [rcx + r15 + 0xa8]
 /// 所以这里必须**运行时解引用**：静态映像里那 8 字节是 0，是启动之后才填进去的。
 /// 读不到（或还没填）就退回「不做 clamp」——与 4.5.3 表地址解析失败时的行为一致。
-constexpr uint32_t kModMetaPtrRva = 0x2A29CF0u;
+/// 【4.6.1 重定位】旧 0x2A29CF0 + 0xC030 = 0x2A35D20。新 modifier_value
+/// （0x00E427F0）在 0x00E42814 处仍是 `mov r15,[rip+0x1BF3505]`，目标即本 RVA；
+/// 随后的 `imul rcx,rax,0xB0` / `[rcx+r15+0xA8]` / `shr eax,5` / `test al,1` 未变。
+constexpr uint32_t kModMetaPtrRva = 0x2A35D20u;
 
 const void* modifier_meta_table() {
     const void* p = nullptr;
