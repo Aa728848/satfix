@@ -12,6 +12,54 @@
 
 ---
 
+## v0.5.3
+
+适配 **Stellaris Corona Borealis v4.6.2 (9281)**（`stellaris.exe` 构建时间戳 `0x6B12A621`，2026-12-04）。Windows 侧 19 个钩子与 7 个辅助函数全部重新落位，仍是回写模式。
+
+### 1. 26 个 RVA 全部重定位
+
+这次没有 4.6.2 的 Linux 符号转储，也没有保留 4.6.1 的 exe，因此继续使用生成头文件里的 16 字节序言签名做全 `.text` 扫描；对同形签名再用 `.pdata` 起点/长度/分块、函数体常量、ModifierType 序列与调用链交叉确证。另有独立第二路从 PE 重新推导，26 个结果逐地址一致，4 个数据目标也一致。
+
+代码按区段平移，而不是全文件统一平移：
+
+- CFixedPoint 算术簇 `+0x9040`（`Sqrt` 单独 `+0x8D30`）；
+- `ApplyModifierMult` 双载 `+0xD50`；
+- NShipUtil / 三上限 / 军力 / 伤害簇 `+0x5F00`；
+- 变量效果簇 `+0x7810`；
+- ShipSize / ModifierValue `+0x7290`；
+- 外交权重 `+0x40B0`；变量 helper 分别 `+0x4A40 / +0xCB0 / +0x3BF0 / +0xCE0 / +0xEF0`。
+
+证据写在 `tools/gen_targets_win.py` 的 `RVA_462` / `EVIDENCE_462`，未改动历史覆盖表。
+
+### 2. 数据段常量同步
+
+三个船级修正表与 ModifierType 元数据指针统一 `+0xD030`：
+
+- `hull` `0x2A44D04`、`armor` `0x2A44D40`、`shield` `0x2A44D7C`；
+- ModifierType 元数据指针 `0x2A42D50`（旧 `0x2A35D20`）。
+
+三个上限函数中的 `design+0x468` 船级索引、`[table+class*4]` 取法、伤害函数的 7 个 ModifierType 顺序均未变。
+
+### 3. 实机复核
+
+回写模式在 4.6.2 实机启动到主菜单：
+
+- `共装上 19/19 个钩子（跳过 0）`，辅助函数签名 `7/7`，内建 14 组自检全过；
+- `CShipSize::PostReadInit` 与 `ApplyModifierMult(cfx)` 已发生真实调用；
+- HULLSCAN 在多个 `CShipSize` 对象上仍于 `+0x6F0` 读到 `10000000`、`20000000`、`30000000`、`240000000`、`480000000` 等脚本基础船体值，确认 4.6.2 无需改偏移；
+- 游戏到达主菜单后正常关闭，窗口全程响应，无崩溃、无 EVENT。
+
+该轮没有加载存档，因此只触发了上述两条路径的首次调用；其余目标的身份由双路静态确证、运行时签名校验与离线对拍覆盖，尚无 4.6.2 的实战溢出样本。
+
+本次验证不依赖 `stellaris-mcp`，使用 Stellaris Launcher 的 `stl launch` 与插件自身日志。
+
+### 4. 构建
+
+- 回写模式构建通过 `test_winhook`、`test_stl_fix_win`（58 项）、`test_load_plugin` 与发布包 24 项合规检查；
+- 生成头文件时间戳为 `0x6B12A621`，26 个目标签名自检全部通过。
+
+---
+
 ## v0.5.2
 
 适配 **Stellaris Corona Borealis v4.6.1 (25d2)**（`stellaris.exe` 构建时间戳 `0x6B07CC2B`）。这是 4.6 的小版本补丁；Windows 侧全部 19 个钩子与 7 个辅助函数已重新落位，仍是回写模式。

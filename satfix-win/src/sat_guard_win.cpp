@@ -1266,10 +1266,14 @@ struct MaxHpRecipe {
 ///   hull   0xBB684D `lea rax,[rip+0x1E81480]` -> 0x2A37CD4
 ///   armor  0xBB7ABE `lea rax,[rip+0x1E8024B]` -> 0x2A37D10
 ///   shield 0xBB708C `lea rax,[rip+0x1E80CB9]` -> 0x2A37D4C
+/// 【4.6.2 重定位】数据段整体 +0xD030；新地址仍由三上限函数体内的 lea 直接读出：
+///   hull   0xBBC74D `lea rax,[rip+...]` -> 0x2A44D04
+///   armor  0xBBD9BE `lea rax,[rip+...]` -> 0x2A44D40
+///   shield 0xBBCF8C `lea rax,[rip+...]` -> 0x2A44D7C
 /// 每个函数随后都是 `lea rax,[rax+rbx*4]`，rbx = byte [design+0x468]，索引方式未变。
-constexpr uint32_t kClassTableShield = 0x2A37D4Cu;
-constexpr uint32_t kClassTableArmor  = 0x2A37D10u;
-constexpr uint32_t kClassTableHull   = 0x2A37CD4u;
+constexpr uint32_t kClassTableShield = 0x2A44D7Cu;
+constexpr uint32_t kClassTableArmor  = 0x2A44D40u;
+constexpr uint32_t kClassTableHull   = 0x2A44D04u;
 /// 舰船等级下标在 design 里的偏移（三个函数都用 0x468）。
 constexpr int64_t kShipClassOff = 0x468;
 
@@ -1375,7 +1379,10 @@ inline bool is_hp_modifier_type(int t) {
 /// 【4.6.1 重定位】旧 0x2A29CF0 + 0xC030 = 0x2A35D20。新 modifier_value
 /// （0x00E427F0）在 0x00E42814 处仍是 `mov r15,[rip+0x1BF3505]`，目标即本 RVA；
 /// 随后的 `imul rcx,rax,0xB0` / `[rcx+r15+0xA8]` / `shr eax,5` / `test al,1` 未变。
-constexpr uint32_t kModMetaPtrRva = 0x2A35D20u;
+/// 【4.6.2 重定位】旧 0x2A35D20 + 0xD030 = 0x2A42D50。新 modifier_value
+/// （0x00E49A80）在 0x00E49AA4 处 `mov r15,[rip+...]`；apply_mul_cfx/fp15 也读同一指针，
+/// 随后仍是 `imul rcx,rax,0xB0` / `[rcx+r15+0xA8]` / `shr eax,5` / `test al,1`。
+constexpr uint32_t kModMetaPtrRva = 0x2A42D50u;
 
 const void* modifier_meta_table() {
     const void* p = nullptr;
@@ -1910,6 +1917,9 @@ extern "C" long long* detour_hull_max(long long* ret, const void* design, const 
 constexpr int64_t kShipSizeMaxHpOff = 0x6f0;
 
 /// 偏移已在 4.6.0 上活体复核为 0x6f0（见上），恢复回写。
+/// 【4.6.2 复核】启动阶段 HULLSCAN 再次在多个 CShipSize 对象命中 +0x6f0，
+/// 读到 10000000 / 20000000 / 30000000 / 240000000 / 480000000 等已知船体量级，
+/// 确认 4.6.2 仍为 0x6f0；f98 上的 10000000 是另一个固定字段，不是 max_hitpoints。
 /// 回写仍受「只认负值」的硬闸门保护（v >= 0 直接早退，正常正值一律不动），
 /// 误改风险被限制在「CShipSize 的 max_hitpoints 槽位确为负数」这一 wrap 铁证场景。
 constexpr bool kShipSizeWriteEnabled = true;

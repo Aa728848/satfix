@@ -367,4 +367,30 @@ case 0xf 里 param_1 本来就是定点格式、值已在格式内，所以编�
   - cfx_get_rounded64：COMDAT 折叠，与 cfx_get_rounded 同地址，一个钩子覆盖两者
   - cfx_safe_sqrt_int：Windows 侧无对应代码（MSVC 不生成该重载的那步换算）
 
+============================================================================
+4.6.2（构建 0x6B12A621）启动与主菜单实机验证 —— 2026-12-09 22:09
+============================================================================
+命令: stl plugin enable satfix; stl launch --no-notice
+构建: v0.5.3 / 回写模式（REPLACE=1, satfix-build-mode:write-back）
+游戏: Corona Borealis v4.6.2 (9281)，PE 0x6B12A621（2026-12-04 11:38 UTC）
+
+[satfix] exe build 0x6B12A621（期望 0x6B12A621）
+[satfix] 自检 自检合计 14 组，失败 0 组
+[satfix] 目标: 签名校验通过 19/19，未定位 1（见下），本构建适配 19
+[satfix] 辅助函数: 签名校验通过 7/7（变量系统 EXACT 可用）
+[satfix] 共装上 19/19 个钩子（跳过 0）  [REPLACE 已开]
+[satfix] 首次调用: CShipSize::PostReadInit
+[satfix] 首次调用: ApplyModifierMult(cfx)
+
+所有 19 个 hooked 行都指向 4.6.2 的新 RVA（例如 hull @ ...0A0C2A0、ship_size_max_hp @ ...0C9B3A0）；
+游戏正常到达主菜单，窗口 Responding=True；验证后由 stl stop 正常关闭，无崩溃、无 EVENT。
+
+HULLSCAN 活体复核（diag_recompute_calls=30，验证后已恢复 0）：
+  多个 CShipSize 对象在 +0x6f0 读到 10000000 / 20000000 / 30000000 / 50000000 /
+  60000000 / 120000000 / 240000000 / 480000000 / 10000000000 等脚本基础船体量级，
+  证明 4.6.2 的 max_hitpoints 偏移仍是 +0x6f0，而不是 4.5.3 的 +0x6b8。
+
+边界：本轮只启动到主菜单，未加载存档，因此只触发了 PostReadInit 与 ApplyModifierMult 的
+首次调用；其余目标由静态双路定位、签名校验和离线 58 项对拍覆盖，尚无 4.6.2 实战 EVENT 样本。
+
 构建门禁：25/25 + 58/58 + 14组 + 24/24 全绿，17/17 目标 + 4/4 辅助函数。
