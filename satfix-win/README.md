@@ -1,10 +1,12 @@
 # satfix-win —— Stellaris 定点溢出守卫（Windows DLL 插件）
 
+回写版自动启用读档用的星系矩阵验证缓存（见 [docs/PERFORMANCE.md](docs/PERFORMANCE.md)）；跑年不安装额外性能钩子。
+
 `satfix` 的 Windows x64 实现，遵循 [Stellaris Launcher 插件手册 v2](https://github.com/Yidhar/stellaris-launcher/blob/main/docs/PLUGIN_HANDBOOK.zh-CN.md) 构建。
 
 - **当前插件版本**：`v0.5.3`（`satfix — Fixed-Point Overflow Guard`）
 - **当前适配游戏**：**Stellaris Corona Borealis v4.6.2 (9281)**（`stellaris.exe` PE 时间戳 `0x6B12A621`）
-- **Hook 覆盖**：**19 个已确证目标**（EXACT 9 / INPUT_GUARD 1 / OBSERVE 9）+ **7 个辅助函数**；全部通过汇编转发桩安装，确保零寄存器破坏。
+- **Hook 覆盖**：**19 个已确证目标**（EXACT 9 / INPUT_GUARD 1 / OBSERVE 9）+ **8 个辅助函数**；正常回写版跳过纯计数 Atan2，其余通过汇编转发桩安装，确保零寄存器破坏。
 
 > 历史逆向定位证据、6 次 ABI / 偏移踩坑复盘、LTCG 寄存器保全事故分析以及 4.5.2 → 4.5.3 → 4.6.0 演进详情已独立归档至 [`docs/ENGINEERING_NOTES.md`](docs/ENGINEERING_NOTES.md)，本文档聚焦当前版本的架构、行为与操作说明。
 
@@ -14,9 +16,9 @@
 
 | 文件 / 目录 | 作用 |
 | --- | --- |
-| `src/sat_guard_win.cpp` | 插件本体：`DllMain`、日志系统、配置热重载、主线程泵、19 个 detour、活体探针 |
-| `src/detour_stubs.asm` | 19 个钩子的 MASM64 寄存器保全转发桩（应对 MSVC `/GL` LTCG 破坏集契约） |
-| `src/satfix_targets_win.generated.hpp` | **自动生成，勿手改**；包含当前构建的 PE 时间戳、19+7 组 RVA 与 16 字节序言签名 |
+| `src/sat_guard_win.cpp` | 插件本体：日志、配置快照、算术与读档矩阵钩子、活体探针 |
+| `src/detour_stubs.asm` | 21 个钩子的 MASM64 寄存器保全转发桩（19 算术 + 2 矩阵）（应对 MSVC `/GL` LTCG 破坏集契约） |
+| `src/satfix_targets_win.generated.hpp` | **自动生成，勿手改**；包含 19 个算术目标、8 个辅助函数及 2 个读档矩阵入口的 RVA 与序言签名 |
 | `winhook.hpp` | Windows x64 hook 引擎（5 字节 `E9 rel32` → relay → 蹦床，含 rel8→rel32 加宽与线程挂起原子补丁） |
 | `satfix128.hpp` | 128 位中间量算术（基于 `<intrin.h>` 的 `_umul128`/`_mul128`/`_udiv128` + 自写长除，替代 GCC `__int128`） |
 | `stl_fix_win.hpp` | 定点饱和参考实现（`CFixedPoint` 十进制与 `fpml` 二进制方言，无外部依赖） |
@@ -56,12 +58,12 @@
 
 这使得钩子对游戏调用点的寄存器破坏集恒为**空集**，比原函数更保守。
 
-### 2.3 线程模型与主线程泵
+### 2.3 线程模型与配置快照
 
 严格遵循插件手册 §6.1 与 §6.3：
 - **`DllMain`**：只调用 `DisableThreadLibraryCalls` + `CreateThread`，不等待、不加载 DLL、不碰引擎或文件。
-- **后台初始化/监听线程**：完成构建校验、安装钩子后，每 2 秒检查一次 `config\satfix.ini` 的修改时间并置位原子标志 `g_reload_requested`，绝不碰游戏对象或引擎函数。
-- **主线程泵**：配置重读、统计汇总等重活推迟到游戏线程下一次进入被 hook 函数时执行；多线程日志通过 `SRWLOCK` + 整行单次缓冲 `fputs` 保证不交错断行。
+- **后台初始化/监听线程**：每 2 秒检查 `config\satfix.ini` 的修改时间，变化后读取并发布新配置，不操作引擎对象。
+- **游戏线程**：用线程本地快照，版本变化才加共享锁刷新。按缓存行分片计数；心跳开启时额外递增全局序号。自有并行线程只计算图快照。
 
 ### 2.4 双重版本校验
 
@@ -73,7 +75,7 @@ Windows 版 `stellaris.exe` 无 PDB 且不导出 C++ 游戏符号，因此采用
 
 ## 3. 目标清单（Corona Borealis v4.6.2 / `0x6B12A621`）
 
-策略分布以 `src/satfix_targets_win.generated.hpp` 为权威：**EXACT 9 / INPUT_GUARD 1 / OBSERVE 9**（合计 19），另有 **7 个辅助函数**。
+策略分布以 `src/satfix_targets_win.generated.hpp` 为权威：**EXACT 9 / INPUT_GUARD 1 / OBSERVE 9**（合计 19），另有 **8 个辅助函数**。
 
 ### 3.1 19 个 Hook 目标
 
@@ -91,7 +93,7 @@ Windows 版 `stellaris.exe` 无 PDB 且不导出 C++ 游戏符号，因此采用
 | `cfx_sqrt` | `CFixedPoint::Sqrt() const` | `0x01D0C0C0` | INPUT_GUARD | 负输入在原实现会被当作极大无符号数迭代；检测并夹取 |
 | `cfx_safe_sqrt` | `CFixedPoint::SafeSqrt() const` | `0x01D10030` | OBSERVE | 记录负输入；ABI `(src=rcx, out=rdx)` |
 | `cfx_round_to` | `CFixedPoint::RoundTo(CFixedPoint const&)` | `0x01D0FBE0` | OBSERVE | 记录 `divisor==0` 与 `v + divisor/2` 溢出 |
-| `cfx_atan2` | `CFixedPoint::Atan2(...)` | `0x01D0FD00` | OBSERVE | 记录参数平方越界量级 |
+| `cfx_atan2` | `CFixedPoint::Atan2(...)` | `0x01D0FD00` | OBSERVE | 仅影子/探针计数；正常回写版跳过 |
 | `cfx_get_rounded_fp15` | `CFixedPoint::GetRounded(fpml<...,15> const&)` | `0x01D0FB00` | OBSERVE | ABI `(out=rcx, src=rdx)`；4.6 起游戏自身已加入饱和钳位 |
 | `var_multiply` | `CMultiplyVariableEffect::ExecuteActual` | `0x018F42D0` | EXACT | **4.6 token 链已适配：忠实复算并比对；mismatch 即游戏 64 位算错，回写精确饱和值（`v1!=sat` 已证明完备无假阳）** |
 | `var_add` | `CAddVariableEffect::ExecuteActual` | `0x018F3860` | EXACT | 同上（`cfx::add`），忠实复算 + 回写饱和值 |
@@ -101,12 +103,13 @@ Windows 版 `stellaris.exe` 无 PDB 且不导出 C++ 游戏符号，因此采用
 
 > **唯一未定位项 `cfx_safe_sqrt_int`（`CFixedPoint::SafeSqrt(long long)`）**：经 4.5.2 反编译核实，Windows 版 `MTTHModifyNumber` 的 `case 0xf` 直接调用引用版 `SafeSqrt(CFixedPoint const&)` 且自带负值判断，MSVC 不生成整数重载及其 `p * 100000` 溢出点，因此**并非功能缺口**。
 
-### 3.2 7 个辅助函数（只解析地址与验签，不装钩子）
+### 3.2 8 个辅助函数（只解析地址与验签，不装钩子）
 
 | Key | 对应函数 | 4.6.2 RVA | 当前用途 |
 | --- | --- | :---: | --- |
 | `ship_size_of` | 从 `CBaseDesignImplementation` 取当前成长阶段 `CShipSize*` | `0x003B02F0` | **启用**：三上限重算链第一步（调用前先校验 `design` vtable 落在本映像内） |
 | `modifier_value` | `CShipSize::GetModifierValue(CModifier const&, ModifierType)` | `0x00E49A80` | **启用**：三上限重算链取值原语 |
+| `ship_size_modifier_id` | 舰型专属修正映射 | `0x00E4BE70` | 零值复核批量查找 |
 | `access_var_pointer` | `AccessVariablePointer` | `0x00B06C90` | **启用**：变量 token 链第一步 |
 | `cvars_get` | `CVariables::GetVariable` | `0x00297070` | 暂未调用（4.6 变量效果链已不再走此函数） |
 | `cvars_set` | `CVariables::SetVariable` | `0x008924F0` | **启用**：变量 token 写回 |
@@ -146,7 +149,7 @@ sat    = cfx::mul(base, factor)   // 128 位饱和乘法
 
 ### 4.2 面板「伤害」（`damage_per_day`）与船体基础值（`ship_size_max_hp`）
 
-- **`damage_per_day`**：拦截 `NShipUtil::CalcAverageDamagePerDay` 的 sret 返回槽；伤害总计不可能为负，检出负值或越过上限即封顶为 `INT64_MAX`。经调用图核实，全部 8 个调用者均属 UI/工具提示层，只修正界面显示，不影响战斗伤害结算。
+- **`damage_per_day`**：仅以原始值绝对量级超过 `INT64_MAX / 100000` 作为极值启发式；小负值保留并首次记录。
 - **`ship_size_max_hp`**：拦截 `CShipSize::PostReadInit()`，在 mod 加载 `ship_sizes/*.txt` 阶段从源头拦截 `max_hitpoints` 的 wrap 负值（否则污染 `design + 0x10` 后下游重算会产生「同向错」）。
   - ✅ **4.6.2 偏移已复核**：4.5.3 的 `+0x6b8` 在 4.6 已失效；4.6.0 定下的 `+0x6f0` 在 4.6.2 实机启动中仍然成立——多个 `CShipSize` 对象在 `+0x6f0` 读到 `10000000`、`20000000`、`30000000`、`240000000`、`480000000` 等脚本基础船体值。源码仍为 `kShipSizeMaxHpOff=0x6f0` 且 `kShipSizeWriteEnabled=true`，受「仅负值触发」硬闸门保护。
 
@@ -258,7 +261,7 @@ python tools\gen_targets_win.py --check
 | --- | --- | --- |
 | 6.1 | `DllMain` 极简，只创建线程 | 仅 `DisableThreadLibraryCalls` + `CreateThread` + `CloseHandle` |
 | 6.2 | 从模块地址定位插件目录 | `GetModuleHandleExW(FROM_ADDRESS)` + `GetModuleFileNameW` |
-| 6.3 | 引擎函数仅在游戏主线程调用 | 自有线程只做 mtime 检查；重活由主线程泵执行 |
+| 6.3 | 引擎函数由游戏线程调用 | 独立线程只做文件、日志和纯计算 |
 | 6.4 | 原始内存读取带 SEH；不依赖 Linux 偏移 | `whk::safe_read` / `fast_read`；偏移全部在 Windows 侧独立验证 |
 | 6.5 | 与其他插件共存，必须调用原函数 | 全部通过 `TypedHook::call()` 经蹦床转发，不恢复他人钩子 |
 | 6.6 | 永不自行卸载 | 生产路径无 `FreeLibraryAndExitThread` |

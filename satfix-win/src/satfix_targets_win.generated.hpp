@@ -5,7 +5,7 @@
 //  文件大小   : 47419512 字节
 //  PE TimeDateStamp : 0x6B12A621
 //  ImageBase  : 0x140000000
-//  生成时间   : 2026-12-09 22:12:42
+//  生成时间   : 2026-12-12 13:56:28
 //  确证目标   : 19/20（另有 1 个尚未定位）
 //
 //  与 Linux 侧的根本差别
@@ -75,6 +75,7 @@ inline const uint8_t kSig_mpe15[SATFIX_WIN_SIG_LEN] = { 0x48, 0x89, 0x5c, 0x24, 
 inline const uint8_t kSig_mpe7[SATFIX_WIN_SIG_LEN] = { 0x48, 0x89, 0x5c, 0x24, 0x08, 0x57, 0x48, 0x83, 0xec, 0x20, 0x4c, 0x8b, 0x0a, 0x49, 0x8b, 0xf8 };
 inline const uint8_t kSig_damage_per_day[SATFIX_WIN_SIG_LEN] = { 0x48, 0x89, 0x5c, 0x24, 0x18, 0x48, 0x89, 0x54, 0x24, 0x10, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41 };
 inline const uint8_t kSig_ship_size_max_hp[SATFIX_WIN_SIG_LEN] = { 0x48, 0x89, 0x5c, 0x24, 0x18, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57 };
+inline const uint8_t kSig_ship_size_modifier_id[SATFIX_WIN_SIG_LEN] = { 0x0f, 0xb6, 0xc2, 0x44, 0x8b, 0xd2, 0x35, 0xc5, 0x9d, 0x1c, 0x81, 0x4c, 0x8b, 0xd9, 0x44, 0x69 };
 inline const uint8_t kSig_access_var_pointer[SATFIX_WIN_SIG_LEN] = { 0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x6c, 0x24, 0x10, 0x56, 0x48, 0x83, 0xec, 0x60, 0x48 };
 inline const uint8_t kSig_cvars_get[SATFIX_WIN_SIG_LEN] = { 0x48, 0x89, 0x5c, 0x24, 0x10, 0x48, 0x89, 0x6c, 0x24, 0x18, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55 };
 inline const uint8_t kSig_cvars_set[SATFIX_WIN_SIG_LEN] = { 0x4c, 0x89, 0x44, 0x24, 0x18, 0x66, 0x89, 0x54, 0x24, 0x10, 0x48, 0x83, 0xec, 0x48, 0x0f, 0xb6 };
@@ -82,6 +83,8 @@ inline const uint8_t kSig_cfp_getvalue[SATFIX_WIN_SIG_LEN] = { 0x48, 0x89, 0x5c,
 inline const uint8_t kSig_cvars_findget[SATFIX_WIN_SIG_LEN] = { 0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x7c, 0x24, 0x10, 0x48, 0x63, 0x59, 0x1c, 0x4c, 0x8b };
 inline const uint8_t kSig_ship_size_of[SATFIX_WIN_SIG_LEN] = { 0x40, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b, 0x01, 0x48, 0x8b, 0xd9, 0xff, 0x50, 0x10, 0x48 };
 inline const uint8_t kSig_modifier_value[SATFIX_WIN_SIG_LEN] = { 0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x6c, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x48 };
+inline const uint8_t kSig_galaxy_build[SATFIX_WIN_SIG_LEN] = { 0x48, 0x89, 0x4c, 0x24, 0x08, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x81 };
+inline const uint8_t kSig_galaxy_row[SATFIX_WIN_SIG_LEN] = { 0x48, 0x89, 0x5c, 0x24, 0x18, 0x44, 0x89, 0x4c, 0x24, 0x20, 0x89, 0x54, 0x24, 0x10, 0x55, 0x56 };
 
 inline const Target kTargets[] = {
     {"cfx_get_rounded", "CFixedPoint::GetRounded() const  /  GetRounded64() const", 0x01d0fba0u, kSig_cfx_get_rounded, kExact, "16B 序言全 .text 唯一命中；候选无 .pdata（叶子，与 4.6.1 一致）。体形 0x1D0FBA0 起为 mov rax,[rcx] / lea rcx,[rax-0xC350] / test+js/ lea rcx,[rax+0xC350] / movabs 0x29F16B11C6D1E109 / imul / sar 0xE / ret，正是 GetRounded 的 ±50000 后除 100000。旧CFixedPoint 邻簇整体 +0x9040，cfx_to_fp15 与 get_rounded_fp15 的相对间距仍为 +0x60/+0xA0。【4.6.1 重定位】旧 0x01CFF460 + 0x7700 -> 0x01D06B60。16 字节序言在 .text 唯一命中；叶子函数无 .pdata（预期）；函数体仍是 x±0xC350 后 /0x186A0 的同一实现。【4.6 重定位】掩码字节全等，全 .text 唯一命中（保留字节 49/49）；叶子函数无 .pdata（预期）。位移 +0x1AE780。新址 0x01CFF460。【4.5.3 重定位】掩码字节全等，全 .text 唯一命中；.pdata 无条目=叶子函数（预期），旧 50B 全同。位移 +0x4B70，win dump FUN_141b4c170（17 行）：lVar1=*p1; lVar2=lVar1-50000; if(-1<lVar1) lVar2=lVar1+50000; return lVar2/100000; 与 Linux 的 CFixedPoint::GetRounded/GetRounded64（反编译 8599412/8599430，两函数体**完全相同**）逐字一致。MSVC 的 COMDAT 折叠把这两个相同函数合并成了一份，所以只有一个地址 —— 这与「脚本里查 GetRounded 得 0 命中、GetRounded 形状的孪生只有 1 个」互相印证。已实测溢出：INT64_MAX -> 游戏得 -92233720368547，饱和版 +92233720368547。"},
@@ -124,6 +127,7 @@ inline constexpr int kUnresolvedCount = sizeof(kUnresolved) / sizeof(kUnresolved
 /// 用途：var_add / var_multiply 要做 EXACT，必须能**读回变量的当前值**再复算饱和加法/乘法。
 /// 这四个就是那条路径。它们同样带序言签名，游戏更新后会被校验挡下。
 inline const Helper kHelpers[] = {
+    {"ship_size_modifier_id", "CShipSize modifier mapping", 0x00e4be70u, kSig_ship_size_modifier_id, "Linux 4.6:3939806 CShipSize::GetModifierValue 通用与专属双查找，FNV1a 缺项 0x25f。Win 462 E49AD9/E49B37/E49B4D：RCX=size, EDX=type, EAX=专属类型，E49AF4 扫描类型。E4BE70..E4BF41 叶函数无 .pdata，+AA8/+AB4 映射表，E4BF27 缺项 0x25f。"},
     {"access_var_pointer", "AccessVariablePointer(CEventScope&, CString const&)", 0x00b06c90u, kSig_access_var_pointer, "该序言有 3 处；本候选 0xB06C90 是 var_multiply 0x18F4353 与 var_add 0x18F38E0 的首个 helper 调用目标，.pdata 长度 234 与 4.6.1相同；体内仍引用 local_ 前缀常量（0x2AD97C4 等）。身份由两个调用者反向确证，整体 +0x4A40。【4.6.1 重定位】旧 0x00B00910 + 0x1940 -> 0x00B02250。该序言有 3 处同形；本候选 .pdata 长度 234 与 4.6.0 相同，且是 var_multiply/var_add 的首个 helper 调用目标，身份由调用点反向确证。【4.6 重定位】新址 0x00B00910（234 字节，旧 205，.pdata start=True）。判据：每个 var_* 的首个 call（var_multiply 0x018E8EC3 / var_add 0x018E8450），体内建 local_ 前缀（len 6）+ 三分支 CEventScope，与 4.5.3 同构。⚠ ABI 变了：第二参从 CString const* 变成 uint16 token，三参并两参 ——long long fn(scope=rcx, token=edx)。插件目前不再调用它（影子复算停用）。【4.5.3 重定位】掩码字节全等，唯一命中；.pdata 起点 size=205 与旧 205 相同。位移 +0x1BC0，从 var_multiply 的调用点读出。体内先建字符串 \"local_\" 再 FUN_141b2f670(name, len, 0, \"local_\", 6)（= 拼前缀判断），随后按 CEventScope 是否已绑定分别走 FUN_1403965c0/FUN_140396a90/FUN_140392020 —— 与 Linux AccessVariablePointer 的三分支同构。ABI：longlong fn(scope, name)。"},
     {"cvars_get", "CVariables::GetVariable(CString const&) const", 0x00297070u, kSig_cvars_get, "该序言有 38 处；候选 0x297070 是唯一同时满足 .pdata 长度 217（与 4.6.1 相同）且处于旧地址近邻簇的命中，体内保留 hash/比较调用对（0x1D06850 /0x21F00B0）与桶查找形状；该 helper 当前只验签、不参与 4.6 变量链，整体 +0xCB0。【4.6.1 重定位】旧 0x00295C10 + 0x7B0 -> 0x002963C0。序言有 38 处同形；本候选 .pdata 长度 217 与 4.6.0 相同，体内仍是 call 0x01CFDAB0 算哈希、按 (hash&mask)*0x40 + [this+8] 定桶、call 0x021E5D70 比较 CString。该 helper 当前只验签、不参与变量链。【4.6 重定位】掩码字节全等，唯一命中；.pdata 起点长度 217 与旧 217 相同。位移 +0x6E950。新址 0x00295C10。注意：4.6 的变量效果链已不再调用它（改走 token 键控哈希表），它只是同码仍在。【4.5.3 重定位】掩码字节全等，唯一命中；.pdata 起点 size=217 与旧 217 相同。位移 -0xD0，从 var_multiply 的调用点读出（实参是 vars+8，所以它接的是 CVariables 的哈希表头）。体内 FUN_141b430e0(0, name, len) 算哈希，`(uVar3 & uVar5)*0x40 + *(param_1+8)` 定位桶，再 memcmp 比名字；**返回条目指针**，条目 +0x38 就是 CFixedPoint 值。调用方读 `*(longlong *)(entry + 0x38)` —— 这一条直接给出了变量值的存放偏移。ABI：longlong* fn(vars, out_slot, name)，返回 out_slot。"},
     {"cvars_set", "CVariables::SetVariable(CString const&, CFixedPoint)", 0x008924f0u, kSig_cvars_set, "序言唯一命中；.pdata 长度 97，与 4.6.1 相同。var_multiply 在 0x18F455E、var_add 在 0x18F392C 直接 call 本地址；体内 Emplace 调用0x892B80，且与 cvars_findget 相距 0x140（旧版同距）。整体 +0x3BF0。【4.6.1 重定位】旧 0x0088D260 + 0x16A0 -> 0x0088E900。序言唯一命中；.pdata 长度 97 与 4.6.0 相同；仍由 var_multiply/var_add 的末位写回点调用。【4.6 重定位】新址 0x0088D260（97 字节，旧 108，.pdata start=True）。判据：每个 var_* 的末位写回 call（var_multiply 0x018E90CE / var_add 0x018E849C）；体内 FNV（0x811c9dc5 / 0x1000193）+ Emplace +写 entry+0x10，与 0x0088D120 读 +0x10 互证。⚠ ABI 变了：void fn(vars=rcx, token=edx, value=r8)。插件目前不再调用它。【4.5.3 重定位】掩码字节全等，唯一命中；.pdata 起点 size=108 与旧 108 相同。位移 +0x1300，从 var_multiply 的调用点读出。体内 FUN_1407ab940(vars+8, &entry, hash, name, &value)，当 `local_10 == '\\0'`（条目已存在）时写 `*(entry + 0x38) = value` —— 与 cvars_get 的读偏移 0x38 **互为印证**。ABI：void fn(vars, name, value)。"},
@@ -134,6 +138,11 @@ inline const Helper kHelpers[] = {
 };
 
 inline constexpr int kHelperCount = sizeof(kHelpers) / sizeof(kHelpers[0]);
+
+inline const Helper kGalaxyHooks[] = {
+    {"galaxy_build", "Performance", 0x00b4fc70u, kSig_galaxy_build, "Linux 4.6:2863476 BuildHyperlaneDistances，双三角表 -100000/65535，逐行 ParallelFor，末尾 nearest bypass。Win 462 .pdata B4FC70..B50005，2E534F/98CD25/A15249: RDX=GameState+378，RCX 未用，void。B4FCE1/B4FD21 指向 2A7DA98/2A7DAC8。"},
+    {"galaxy_row", "Performance", 0x00b505a0u, kSig_galaxy_row, "Linux 4.6:2863476 NThreadUtil::ParallelFor<CUpdateNonInitializedWithPathfind>。Win 462 .pdata B505A0..B507DE，唯一 B4FEFA 调用：RCX=五指针闭包，R8D=行长，RDX/R9 原样转发。B508AC 跳过非 -100000；B50F3B/54 系统+65C/650，B50F5B/FE5 边+8/+10，B51320 步长20。"},
+};
 
 }  // namespace satfix_win
 

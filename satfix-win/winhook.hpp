@@ -250,22 +250,34 @@ class ThreadFreeze {
     if (snap == INVALID_HANDLE_VALUE) return false;
     THREADENTRY32 te{};
     te.dwSize = sizeof te;
-    if (Thread32First(snap, &te)) {
+    if (!Thread32First(snap, &te)) { CloseHandle(snap); return false; }
+    // Gather and allocate before suspending anyone: a suspended thread may
+    // hold the process heap lock, the loader lock or a CRT stream lock.
+    try {
       do {
         if (te.th32OwnerProcessID != pid) continue;
         if (te.th32ThreadID == me) continue;
+        threads_.push_back(nullptr);
         HANDLE th = OpenThread(THREAD_SUSPEND_RESUME, FALSE, te.th32ThreadID);
-        if (th == nullptr) continue;
-        if (SuspendThread(th) != (DWORD)-1) threads_.push_back(th);
-        else CloseHandle(th);
+        if (th) threads_.back()=th;
+        else threads_.pop_back();
       } while (Thread32Next(snap, &te));
+    } catch (...) {
+      CloseHandle(snap);
+      for (HANDLE th : threads_) if (th) CloseHandle(th);
+      threads_.clear();
+      return false;
     }
     CloseHandle(snap);
+    for (HANDLE& th : threads_) {
+      if (SuspendThread(th)==(DWORD)-1) { CloseHandle(th); th=nullptr; }
+    }
     return true;
   }
 
   void thaw() {
     for (HANDLE th : threads_) {
+      if (!th) continue;
       ResumeThread(th);
       CloseHandle(th);
     }
@@ -718,10 +730,16 @@ class InlineHook {
     }
 
     // 5 字节补丁不是原子写：挂起其余线程再落笔（shk 在 Linux 侧做不到这一点）。
-    // 若挂起失败就退化成不停线程 —— 与我们自己的线程相比风险一致，但不假装安全。
     ThreadFreeze freeze;
     const bool frozen = freeze.freeze();
+    if (!frozen) {
+      DWORD tmp=0; VirtualProtect(target_,kPatch,old,&tmp);
+      cleanup_failed();
+      log("无法枚举线程，放弃安装");
+      return false;
+    }
     const bool wrote = write_code(target_, patch, kPatch, old);
+    freeze.thaw(); // before logging, releasing memory or taking any locks
 
     if (!wrote) {
       log("写入入口补丁失败");
@@ -732,7 +750,7 @@ class InlineHook {
     installed_ = true;
     log("hooked %p -> detour %p（relay %p，蹦床 %p，patch_len=%zu%s）",
         (void*)target_, (void*)detour_, (void*)relay, (void*)tramp, patch_len_,
-        frozen ? "，已挂起其余线程" : "，未能挂起线程");
+        "，已恢复暂停线程");
     return true;
   }
 

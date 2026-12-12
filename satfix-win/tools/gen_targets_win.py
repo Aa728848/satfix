@@ -902,6 +902,9 @@ EVIDENCE_461: dict[str, str] = {
 #   ../_analysis/relocate462/REPORT.md
 # ---------------------------------------------------------------------------
 RVA_462: dict[str, int] = {
+    "ship_size_modifier_id": 0x00E4BE70,
+    "galaxy_build": 0x00B4FC70,
+    "galaxy_row": 0x00B505A0,
     "cfx_get_rounded": 0x01D0FBA0,
     "cfx_to_fp15": 0x01D0FAA0,
     "cfx_get_rounded_fp15": 0x01D0FB00,
@@ -931,6 +934,9 @@ RVA_462: dict[str, int] = {
 }
 
 EVIDENCE_462: dict[str, str] = {
+    "ship_size_modifier_id": "Linux 4.6:3939806 CShipSize::GetModifierValue 通用与专属双查找，FNV1a 缺项 0x25f。Win 462 E49AD9/E49B37/E49B4D：RCX=size, EDX=type, EAX=专属类型，E49AF4 扫描类型。E4BE70..E4BF41 叶函数无 .pdata，+AA8/+AB4 映射表，E4BF27 缺项 0x25f。",
+    "galaxy_build": "Linux 4.6:2863476 BuildHyperlaneDistances，双三角表 -100000/65535，逐行 ParallelFor，末尾 nearest bypass。Win 462 .pdata B4FC70..B50005，2E534F/98CD25/A15249: RDX=GameState+378，RCX 未用，void。B4FCE1/B4FD21 指向 2A7DA98/2A7DAC8。",
+    "galaxy_row": "Linux 4.6:2863476 NThreadUtil::ParallelFor<CUpdateNonInitializedWithPathfind>。Win 462 .pdata B505A0..B507DE，唯一 B4FEFA 调用：RCX=五指针闭包，R8D=行长，RDX/R9 原样转发。B508AC 跳过非 -100000；B50F3B/54 系统+65C/650，B50F5B/FE5 边+8/+10，B51320 步长20。",
     "cfx_get_rounded":
         "16B 序言全 .text 唯一命中；候选无 .pdata（叶子，与 4.6.1 一致）。体形 0x1D0FBA0 起为 mov rax,[rcx] / lea rcx,[rax-0xC350] / test+js"
         "/ lea rcx,[rax+0xC350] / movabs 0x29F16B11C6D1E109 / imul / sar 0xE / ret，正是 GetRounded 的 ±50000 后除 100000。旧"
@@ -1045,6 +1051,7 @@ UNRESOLVED: list[tuple[str, str, str]] = [
 # 才能复算饱和结果并与游戏写回值比对。
 # ---------------------------------------------------------------------------
 HELPERS: list[tuple[str, str, int, str]] = [
+    ("ship_size_modifier_id", "CShipSize modifier mapping", 0x00E4BE70, ""),
     (
         "access_var_pointer",
         "AccessVariablePointer(CEventScope&, CString const&)",
@@ -1218,6 +1225,10 @@ inline const Helper kHelpers[] = {{
 
 inline constexpr int kHelperCount = sizeof(kHelpers) / sizeof(kHelpers[0]);
 
+inline const Helper kGalaxyHooks[] = {{
+{galaxy_rows}
+}};
+
 }}  // namespace satfix_win
 
 #endif  // SATFIX_WIN_TARGETS_GENERATED_HPP
@@ -1272,8 +1283,18 @@ def build(exe: Path) -> str:
         helper_rows.append(
             f"    {{{c_str(key)}, {c_str(desc)}, 0x{rva:08x}u, kSig_{key}, {c_str(ev)}}},")
 
+    def performance_row(key: str) -> str:
+        rva = RVA_462[key]
+        arrays.append(f"inline const uint8_t kSig_{key}[SATFIX_WIN_SIG_LEN] = "
+                      f"{{ {c_bytes(read_sig(pe, rva))} }};")
+        return f'{{"{key}", "Performance", 0x{rva:08x}u, kSig_{key}, {c_str(EVIDENCE_462[key])}}}'
+
+    def group(*keys: str) -> str:
+        return "\n".join("    " + performance_row(key) + "," for key in keys)
+
     import datetime
     return HEADER_TEMPLATE.format(
+        galaxy_rows=group("galaxy_build", "galaxy_row"),
         exe=str(exe),
         size=exe.stat().st_size,
         ts=ts,

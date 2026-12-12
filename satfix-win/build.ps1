@@ -81,6 +81,12 @@ Write-Host '[build] 运行离线对拍'
 & (Join-Path $Out 'test_stl_fix_win.exe')
 if ($LASTEXITCODE -ne 0) { throw '定点对拍失败，别往下走' }
 
+Invoke-Cl -What '星系距离矩阵离线对拍' -ClArgs ($common + @(
+    "/Fo`"$Out\\`"", "/Fe`"$Out\test_galaxy_matrix.exe`"", "`"$Here\test\test_galaxy_matrix.cpp`""
+))
+& (Join-Path $Out 'test_galaxy_matrix.exe')
+if ($LASTEXITCODE -ne 0) { throw '星系距离矩阵对拍失败' }
+
 # ---- 插件 DLL --------------------------------------------------------------
 $replaceVal = if ($Replace) { 1 } else { 0 }
 

@@ -6,7 +6,7 @@
 //
 //    6.1  DllMain 极简：只 CreateThread，不等待/不加载库/不做文件与网络
 //    6.2  插件文件夹从**自己模块的地址**取，不用工作目录、不写死 Documents
-//    6.3  引擎函数只在游戏主线程调用 -> 见「主线程泵」小节
+//    6.3  自有线程只处理配置、日志和独立计算，不调用游戏引擎。
 //    6.4  原始内存读取用 SEH（winhook::safe_read），坏指针不崩游戏
 //    6.5  detour 必须调原函数、不恢复他人钩子（winhook 的 call()）
 //    6.6  不卸载自己：不调用 FreeLibraryAndExitThread
@@ -25,13 +25,14 @@
 //  未定位的目标会在启动日志里逐条列出 —— 不假装支持。
 //
 //  ── 关于线程（手册 6.3，最容易让游戏静默崩溃的地方）────────────────────
-//  本插件**不**从自有线程调用任何引擎函数。被 hook 的函数本身运行在游戏主线程，
-//  所以 detour 里的读参数/算影子/写回值是安全的。detour 只做「纯算术 + 记数」，
-//  真正的活（日志格式化、配置热重载、统计汇总）都排到 g_tasks，由
-//  「主线程泵」在**下一次游戏主线程进入任一被 hook 函数时**执行。
-//  这样既不需要 hook Present/DXGI，也不会从别的线程碰引擎状态。
+//  游戏线程可能并发进入 detour；配置由监听线程发布，各线程使用自己的快照。
+//  并行求解器只读取已拷贝的图，不持有引擎对象。
 //
 
+#include "call_counts.hpp"
+#include "display_guard.hpp"
+#include "modifier_batch.hpp"
+#include "galaxy_matrix.hpp"
 #include <windows.h>
 #include <fcntl.h>
 #include <io.h>
@@ -286,8 +287,26 @@ Settings read_settings(bool* found) {
     return s;
 }
 
-Settings g_settings;
-std::atomic<bool> g_reload_requested{false};
+Settings g_published;
+SRWLOCK g_config_lock = SRWLOCK_INIT;
+std::atomic<uint64_t> g_config_epoch{0};
+thread_local Settings g_settings{};
+
+void publish_settings(const Settings& next) {
+    AcquireSRWLockExclusive(&g_config_lock);
+    g_published=next;
+    g_config_epoch.fetch_add(1,std::memory_order_release);
+    ReleaseSRWLockExclusive(&g_config_lock);
+}
+
+void refresh_settings() {
+    thread_local uint64_t epoch=0;
+    if (epoch==g_config_epoch.load(std::memory_order_acquire)) return;
+    AcquireSRWLockShared(&g_config_lock);
+    g_settings=g_published;
+    epoch=g_config_epoch.load(std::memory_order_relaxed);
+    ReleaseSRWLockShared(&g_config_lock);
+}
 
 FILETIME settings_mtime() {
     WIN32_FILE_ATTRIBUTE_DATA d{};
@@ -297,10 +316,10 @@ FILETIME settings_mtime() {
 }
 
 // ===========================================================================
-// 统计与「主线程泵」
+// 统计与线程快照
 // ===========================================================================
 
-std::atomic<uint64_t> g_calls{0};
+std::atomic<uint64_t> g_heartbeat_ticket{0};
 std::atomic<uint64_t> g_events{0};
 std::atomic<uint64_t> g_replaced{0};
 
@@ -352,32 +371,33 @@ const char* const kIdxNames[kIdxCount] = {
     "CalcAverageDamagePerDay",
     "CShipSize::PostReadInit",
 };
-std::atomic<uint64_t> g_fn_calls[kIdxCount];
-bool g_fn_seen[kIdxCount] = {false, false, false, false, false, false, false, false,
-                             false, false, false, false, false, false, false, false,
-                             false, false, false};
+satfix::CallCounts<kIdxCount> g_calls;
 
-/// 主线程泵：只在游戏主线程进入被 hook 函数时被调用。
-/// detour 里只做原子写，把重活推迟到这里 —— 满足手册 6.3。
-void game_thread_pump() {
-    if (g_reload_requested.exchange(false)) {
-        bool found = false;
-        g_settings = read_settings(&found);
-        logf("设置已重载（%s）", found ? "config\\satfix.ini" : "文件缺失，用内置默认值");
+// Per-call bookkeeping must not touch a shared cache line. Counts are
+// thread-local and folded into the sharded totals every 1024 calls, which
+// also bounds how long a config reload stays unseen.
+namespace {
+struct LocalCalls { uint64_t n[kIdxCount]{}; unsigned tick = 0; };
+thread_local LocalCalls tl_calls;
+void flush_calls() {
+    refresh_settings();
+    for (int i = 0; i < kIdxCount; ++i) {
+        const uint64_t n = tl_calls.n[i];
+        if (!n) continue;
+        tl_calls.n[i] = 0;
+        if (g_calls.add((unsigned)i, n)) logf("首次调用: %s", kIdxNames[i]);
     }
 }
+}  // namespace
 
-int next_idx() {
-    static std::atomic<int> n{0};
-    return n.fetch_add(1, std::memory_order_relaxed);
-}
 
-void note_first_call(int idx) {
-    if (!g_fn_seen[idx]) {
-        g_fn_seen[idx] = true;
-        // 首次调用心跳（有界输出：每个目标最多 1 行）
-        logf("首次调用: %s", kIdxNames[idx]);
+uint64_t record_call(int idx) {
+    ++tl_calls.n[idx];
+    if ((++tl_calls.tick & 1023u) == 0) {
+        flush_calls();  // also refreshes the config snapshot
+        if (g_settings.heartbeat) return g_calls.load();
     }
+    return 0;
 }
 
 /// @brief 周期汇总。
@@ -387,9 +407,14 @@ void note_first_call(int idx) {
 /// `--- heartbeat: 3020000 ... ---[satfix]  ApplyModifierMult(cfx) 1382087`，
 /// 统计就没法读了。这里先在栈上拼好整块，再一次性落盘。
 void maybe_heartbeat(uint64_t total) {
-    if (!g_settings.heartbeat) return;
+    if (!total) return;
     const uint64_t every = g_settings.heartbeat_every;
-    if (every == 0 || (total % every) != 0) return;
+    if (every == 0) return;
+    // Counts arrive in batches, so fire on threshold crossings, not exact multiples.
+    static std::atomic<uint64_t> next{0};
+    uint64_t due = next.load(std::memory_order_relaxed);
+    if (due == 0) { next.store(every, std::memory_order_relaxed); due = every; }
+    if (total < due || !next.compare_exchange_strong(due, total + every)) return;
 
     char buf[1024];
     int off = _snprintf_s(buf, sizeof buf, _TRUNCATE,
@@ -397,7 +422,7 @@ void maybe_heartbeat(uint64_t total) {
                           (unsigned long long)total, (unsigned long long)g_events.load());
     if (off < 0) off = 0;
     for (int i = 0; i < kIdxCount && off < (int)sizeof buf - 80; ++i) {
-        const uint64_t n = g_fn_calls[i].load(std::memory_order_relaxed);
+        const uint64_t n = g_calls.sum(i);
         if (n == 0) continue;
         const int w = _snprintf_s(buf + off, sizeof buf - off, _TRUNCATE,
                                   "\n      %-36s %llu", kIdxNames[i], (unsigned long long)n);
@@ -539,13 +564,10 @@ whk::TypedHook<FnGetRounded> g_hook_get_rounded;
 
 extern "C" long long detour_get_rounded(const long long* self) {
     const int idx = kIdxGetRounded;
-    g_calls.fetch_add(1, std::memory_order_relaxed);
-    g_fn_calls[idx].fetch_add(1, std::memory_order_relaxed);
-    note_first_call(idx);
-    game_thread_pump();
+    const uint64_t call_ticket = record_call(idx);
 
     long long x = 0;
-    if (!whk::safe_read(&x, self, sizeof x)) {
+    if (!whk::fast_read(&x, self, sizeof x)) {
         // 读不到就纯透传，绝不让坏指针崩游戏（手册 6.4）
         return g_hook_get_rounded.call(self);
     }
@@ -564,7 +586,7 @@ extern "C" long long detour_get_rounded(const long long* self) {
         return chk.sat;
 #endif
     }
-    maybe_heartbeat(g_calls.load(std::memory_order_relaxed));
+    maybe_heartbeat(call_ticket);
     return game;
 }
 
@@ -572,15 +594,12 @@ whk::TypedHook<FnToFp15> g_hook_to_fp15;
 
 extern "C" long long* detour_to_fp15(const long long* src, long long* ret_slot) {
     const int idx = kIdxToFp15;
-    g_calls.fetch_add(1, std::memory_order_relaxed);
-    g_fn_calls[idx].fetch_add(1, std::memory_order_relaxed);
-    note_first_call(idx);
-    game_thread_pump();
+    const uint64_t call_ticket = record_call(idx);
 
     long long* const r = g_hook_to_fp15.call(src, ret_slot);
 
     long long x = 0;
-    if (!whk::safe_read(&x, src, sizeof x)) return r;
+    if (!whk::fast_read(&x, src, sizeof x)) return r;
 
     const int64_t game = (r != nullptr) ? *r : 0;
     const satfix_decision::Check chk = satfix_decision::check_to_fp15(x, game);
@@ -593,7 +612,7 @@ extern "C" long long* detour_to_fp15(const long long* src, long long* ret_slot) 
             logf("EVENT to_fp15 x=%lld game=%lld sat=%lld  <== 预期不会发生", (long long)x,
                  (long long)game, (long long)chk.sat);
     }
-    maybe_heartbeat(g_calls.load(std::memory_order_relaxed));
+    maybe_heartbeat(call_ticket);
     return r;
 }
 
@@ -776,15 +795,12 @@ void shadow_variable(const char* name, const char* op, const void* self, const v
 
 extern "C" void detour_var_mul(const void* self, const void* scope) {
     const int idx = kIdxVarMultiply;
-    g_calls.fetch_add(1, std::memory_order_relaxed);
-    g_fn_calls[idx].fetch_add(1, std::memory_order_relaxed);
-    note_first_call(idx);
-    game_thread_pump();
+    const uint64_t call_ticket = record_call(idx);
     if (g_settings.enabled && g_settings.verify_variables && kVarShadowSupported)
         shadow_variable("multiply_variable", "mul", self, scope, g_hook_var_mul);
     else
         g_hook_var_mul.call(self, scope);
-    maybe_heartbeat(g_calls.load(std::memory_order_relaxed));
+    maybe_heartbeat(call_ticket);
 }
 
 //  4b) CAddVariableEffect::ExecuteActual —— 变量加法
@@ -793,15 +809,12 @@ extern "C" void detour_var_mul(const void* self, const void* scope) {
 //      （g_hook_var_add 的声明在上一节的变量系统公共段里。）
 extern "C" void detour_var_add(const void* self, const void* scope) {
     const int idx = kIdxVarAdd;
-    g_calls.fetch_add(1, std::memory_order_relaxed);
-    g_fn_calls[idx].fetch_add(1, std::memory_order_relaxed);
-    note_first_call(idx);
-    game_thread_pump();
+    const uint64_t call_ticket = record_call(idx);
     if (g_settings.enabled && g_settings.verify_variables && kVarShadowSupported)
         shadow_variable("add_variable", "add", self, scope, g_hook_var_add);
     else
         g_hook_var_add.call(self, scope);
-    maybe_heartbeat(g_calls.load(std::memory_order_relaxed));
+    maybe_heartbeat(call_ticket);
 }
 
 whk::TypedHook<FnGetRoundedFp15> g_hook_get_rounded_fp15;
@@ -813,11 +826,8 @@ extern "C" long long* detour_get_rounded_fp15(long long* out, const long long* s
     long long* const r = g_hook_get_rounded_fp15.call(out, src);
 
     const int idx = kIdxGetRoundedFp15;
-    g_calls.fetch_add(1, std::memory_order_relaxed);
-    g_fn_calls[idx].fetch_add(1, std::memory_order_relaxed);
-    note_first_call(idx);
-    game_thread_pump();
-    maybe_heartbeat(g_calls.load(std::memory_order_relaxed));
+    const uint64_t call_ticket = record_call(idx);
+    maybe_heartbeat(call_ticket);
     return r;
 }
 
@@ -831,13 +841,10 @@ whk::TypedHook<FnRoundTo> g_hook_round_to;
 
 extern "C" long long detour_round_to(long long* self, const long long* divisor) {
     const int idx = kIdxRoundTo;
-    g_calls.fetch_add(1, std::memory_order_relaxed);
-    g_fn_calls[idx].fetch_add(1, std::memory_order_relaxed);
-    note_first_call(idx);
-    game_thread_pump();
+    const uint64_t call_ticket = record_call(idx);
 
     long long d = 0;
-    const bool d_ok = whk::safe_read(&d, divisor, sizeof d);
+    const bool d_ok = whk::fast_read(&d, divisor, sizeof d);
     const long long r = g_hook_round_to.call(self, divisor);
 
     // OBSERVE：divisor == 0 会让游戏做除零（x86 上会 #DE 崩掉），所以这一条值得记
@@ -845,7 +852,7 @@ extern "C" long long detour_round_to(long long* self, const long long* divisor) 
         g_events.fetch_add(1, std::memory_order_relaxed);
         if (g_settings.verbose_events) logf("EVENT RoundTo divisor == 0！（游戏会除零）");
     }
-    maybe_heartbeat(g_calls.load(std::memory_order_relaxed));
+    maybe_heartbeat(call_ticket);
     return r;
 }
 
@@ -859,12 +866,9 @@ whk::TypedHook<FnAtan2> g_hook_atan2;
 
 extern "C" long long* detour_atan2(long long* ret, const long long* a, const long long* b) {
     const int idx = kIdxAtan2;
-    g_calls.fetch_add(1, std::memory_order_relaxed);
-    g_fn_calls[idx].fetch_add(1, std::memory_order_relaxed);
-    note_first_call(idx);
-    game_thread_pump();
+    const uint64_t call_ticket = record_call(idx);
     long long* const r = g_hook_atan2.call(ret, a, b);
-    maybe_heartbeat(g_calls.load(std::memory_order_relaxed));
+    maybe_heartbeat(call_ticket);
     return r;
 }
 
@@ -894,13 +898,10 @@ whk::TypedHook<FnSafeSqrt> g_hook_safe_sqrt;
 //  这里只判定、只记一行；REPLACE 模式下把输入夹成 0（0 的平方根是 0，语义安全）。
 extern "C" long long* detour_sqrt(long long* ret, const long long* src) {
     const int idx = kIdxSqrt;
-    g_calls.fetch_add(1, std::memory_order_relaxed);
-    g_fn_calls[idx].fetch_add(1, std::memory_order_relaxed);
-    note_first_call(idx);
-    game_thread_pump();
+    const uint64_t call_ticket = record_call(idx);
 
     long long x = 0;
-    const bool ok = whk::safe_read(&x, src, sizeof x);
+    const bool ok = whk::fast_read(&x, src, sizeof x);
     if (ok && x < 0) {
         g_events.fetch_add(1, std::memory_order_relaxed);
         if (g_settings.verbose_events)
@@ -913,7 +914,7 @@ extern "C" long long* detour_sqrt(long long* ret, const long long* src) {
 #endif
     }
     long long* const r = g_hook_sqrt.call(ret, src);
-    maybe_heartbeat(g_calls.load(std::memory_order_relaxed));
+    maybe_heartbeat(call_ticket);
     return r;
 }
 
@@ -923,20 +924,17 @@ extern "C" long long* detour_sqrt(long long* ret, const long long* src) {
 //  唯一可疑的仍是负输入。只记一行，不替换。
 extern "C" long long* detour_safe_sqrt(const long long* src, long long* out) {
     const int idx = kIdxSafeSqrt;
-    g_calls.fetch_add(1, std::memory_order_relaxed);
-    g_fn_calls[idx].fetch_add(1, std::memory_order_relaxed);
-    note_first_call(idx);
-    game_thread_pump();
+    const uint64_t call_ticket = record_call(idx);
 
     long long x = 0;
-    if (whk::safe_read(&x, src, sizeof x) && x < 0) {
+    if (whk::fast_read(&x, src, sizeof x) && x < 0) {
         g_events.fetch_add(1, std::memory_order_relaxed);
         if (g_settings.verbose_events)
             logf("EVENT SafeSqrt x=%lld (%.4f) 为负", (long long)x,
                  static_cast<double>(x) / 1e5);
     }
     long long* const r = g_hook_safe_sqrt.call(src, out);
-    maybe_heartbeat(g_calls.load(std::memory_order_relaxed));
+    maybe_heartbeat(call_ticket);
     return r;
 }
 
@@ -959,13 +957,10 @@ whk::TypedHook<FnMpe> g_hook_mpe7;
 
 void shadow_mpe(const char* name, int idx, whk::TypedHook<FnMpe>& hk, long long* out,
                 const long long* base, const long long* exp) {
-    g_calls.fetch_add(1, std::memory_order_relaxed);
-    g_fn_calls[idx].fetch_add(1, std::memory_order_relaxed);
-    note_first_call(idx);
-    game_thread_pump();
+    const uint64_t call_ticket = record_call(idx);
 
     long long vb = 0, ve = 0;
-    const bool ok = whk::safe_read(&vb, base, sizeof vb) && whk::safe_read(&ve, exp, sizeof ve);
+    const bool ok = whk::fast_read(&vb, base, sizeof vb) && whk::fast_read(&ve, exp, sizeof ve);
     long long* const r = hk.call(out, base, exp);
 
     // 判据：两个操作数的**中间积**是否撑爆 int64。
@@ -985,7 +980,7 @@ void shadow_mpe(const char* name, int idx, whk::TypedHook<FnMpe>& hk, long long*
                      (long long)((r != nullptr) ? *r : 0));
         }
     }
-    maybe_heartbeat(g_calls.load(std::memory_order_relaxed));
+    maybe_heartbeat(call_ticket);
 }
 
 extern "C" long long* detour_mpe15(long long* out, const long long* base, const long long* exp) {
@@ -1019,10 +1014,7 @@ constexpr long long kDiploWeightSane = 100000000000000000LL;
 
 extern "C" long long* detour_diplo_weight(const void* self, long long* ret, const void* group) {
     const int idx = kIdxDiploWeight;
-    g_calls.fetch_add(1, std::memory_order_relaxed);
-    g_fn_calls[idx].fetch_add(1, std::memory_order_relaxed);
-    note_first_call(idx);
-    game_thread_pump();
+    const uint64_t call_ticket = record_call(idx);
     long long* const r = g_hook_diplo_weight.call(self, ret, group);
 
     const long long v = (r != nullptr) ? *r : 0;
@@ -1033,7 +1025,7 @@ extern "C" long long* detour_diplo_weight(const void* self, long long* ret, cons
             logf("EVENT CalcDiplomaticWeight 返回 %lld (%.4f) —— 权重应为非负，疑似溢出",
                  (long long)v, static_cast<double>(v) / 1e5);
     }
-    maybe_heartbeat(g_calls.load(std::memory_order_relaxed));
+    maybe_heartbeat(call_ticket);
     return r;
 }
 
@@ -1067,8 +1059,7 @@ extern "C" long long* detour_diplo_weight(const void* self, long long* ret, cons
 //    * 面板调度器 FUN_1411519f0 把结果写进**栈上临时槽**，然后 `return 1`（状态码）；
 //    * 调用本函数的 8 个函数全是 UI 层（工具提示 / 面板），无一是战斗函数；
 //    * 战斗伤害走 TakeDamage/DealDamage 那条完全不同的链。
-//  判据很硬：**伤害不可能为负**，负值或 > 9.2e13 游戏单位就必然是 wrap。
-constexpr long long kDamageSane = 9223372036854775807LL / 100000;  // 9.2e13 游戏单位
+//  原版长跑观察到小负数；按旧极值阈值两侧对称筛选，不以符号单独认定回绕。
 /// 伤害溢出的封顶值 = int64 上界（即「92 万亿游戏单位」那个天花板）。
 constexpr long long kDamageSaturate = 9223372036854775807LL;
 
@@ -1079,20 +1070,17 @@ whk::TypedHook<FnDamagePerDay> g_hook_damage;
 extern "C" long long* detour_damage_per_day(long long* ret, const void* design, const void* mods,
                                  const void* fleet, char a5, void* a6) {
     const int k = kIdxDamagePerDay;
-    g_calls.fetch_add(1, std::memory_order_relaxed);
-    g_fn_calls[k].fetch_add(1, std::memory_order_relaxed);
-    note_first_call(k);
-    game_thread_pump();
+    const uint64_t call_ticket = record_call(k);
 
     long long* const r = g_hook_damage.call(ret, design, mods, fleet, a5, a6);
 
     if (r == nullptr) {
-        maybe_heartbeat(g_calls.load(std::memory_order_relaxed));
+        maybe_heartbeat(call_ticket);
         return r;
     }
     long long v = 0;
     if (!whk::fast_read(&v, r, sizeof v)) {
-        maybe_heartbeat(g_calls.load(std::memory_order_relaxed));
+        maybe_heartbeat(call_ticket);
         return r;
     }
     // 诊断：前几次 + 大值/负值都打出来（用独立计数器，别复用同一个 —— 踩过坑）。
@@ -1107,18 +1095,12 @@ extern "C" long long* detour_damage_per_day(long long* ret, const void* design, 
             logf("DIAG dmg ret=%p *ret=%lld (%.4f)%s", r, v, static_cast<double>(v) / 1e5,
                  big ? "  <<大值/负值" : "");
     }
-    // ★ 回写：把 wrap 出来的伤害改成饱和值（INT64_MAX，即那个「92 万亿」上限）。
-    //
-    // 为什么可以直接写 `*r`：`r` 就是函数的 sret 返回槽（`return param_1`），
-    // 它是**专门用来放返回值**的，不是共享结构里的某个字段 —— 写它不会碰到别的统计项。
-    // 这也是为什么这里能比三个上限函数更激进：那三个要重算比对（因为拿不准有没有溢出），
-    // 而这里判据本身就很硬 —— 伤害是「总计 × 倍率」，**不可能为负**，
-    // 出现负值或超过 int64 上界（9.2e13 游戏单位）就必然是 wrap。
-    //
-    // 实测现场（同一函数连续三次调用）：
-    //     *ret = 2078190048            (20781.90)            <- 正常
-    //     *ret = 1915870600908122664   (19158706009081.23)   <- wrap，本分支命中
-    if (v < 0 || v > kDamageSane) {
+    if (v<0 && !satfix::display::extreme(v)) {
+        static std::atomic_flag first=ATOMIC_FLAG_INIT;
+        if (!first.test(std::memory_order_relaxed) && !first.test_and_set())
+            logf("OBSERVE CalcAverageDamagePerDay raw=%lld 非极值负数，保留原值",v);
+    }
+    if (satfix::display::extreme(v)) {
         g_events.fetch_add(1, std::memory_order_relaxed);
         // 限流：舰船详情面板**每帧**都会重算同一个设计，不限流一次点击就能刷上万行
         // （实测 19808 行把 20000 行的日志上限打满，真信号被淹）。
@@ -1145,7 +1127,7 @@ extern "C" long long* detour_damage_per_day(long long* ret, const void* design, 
         *r = kDamageSaturate;
 #endif
     }
-    maybe_heartbeat(g_calls.load(std::memory_order_relaxed));
+    maybe_heartbeat(call_ticket);
     return r;
 }
 //
@@ -1467,8 +1449,37 @@ bool design_has_plausible_vtable(const void* design) {
     return true;
 }
 
+// Limit the batch to one guard evaluation. Never cache CModifier* past it.
+bool absent_queries(const MaxHpRecipe& recipe,const void* size,const void* mods,
+                    satfix::modifiers::Queries& out) {
+    using Map=int (*)(const void*,int);
+    const auto map=reinterpret_cast<Map>(helper_addr("ship_size_modifier_id"));
+    if (!map) return false;
+    const auto* obj=static_cast<const char*>(mods);
+    int count=0;
+    if (!whk::fast_read(&count,obj+0x1c,sizeof count) || count<0 || count>4096) return false;
+    satfix::modifiers::Queries q{{recipe.type_add,recipe.type_mul,recipe.type_class_base,recipe.type_class_mul}};
+    q.count=recipe.type_class_base && recipe.type_class_mul ? 4u : 2u;
+    if (count>0) {
+        if (count<16) return false;
+        const int* ids=nullptr;
+        if (!whk::fast_read(&ids,obj+0x10,sizeof ids) || !ids) return false;
+        __try {
+            for (unsigned i=0;i<q.count;++i) q.mapped[i]=map(size,q.generic[i]);
+            for (int i=0;i<count;++i) {
+                q.observe(ids[i]);
+                if (q.present==((1u<<q.count)-1)) return false;
+            }
+        } __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
+    }
+    out=q;
+    return true;
+}
+
+// A miss may accelerate rejection of an ordinary zero. Potential corrections
+// always go back through the unbatched path before any write.
 bool recompute_max_hp(const MaxHpRecipe& r, const void* design, const void* mods, int64_t* out,
-                      MaxHpDetail* d) {
+                      MaxHpDetail* d, bool* batch_used=nullptr) {
     if (d != nullptr) *d = MaxHpDetail{};
     auto ship_size_of = reinterpret_cast<FnShipSizeOf>(helper_addr("ship_size_of"));
     auto get_modifier = reinterpret_cast<FnModifierValue>(helper_addr("modifier_value"));
@@ -1499,9 +1510,17 @@ bool recompute_max_hp(const MaxHpRecipe& r, const void* design, const void* mods
         return false;
     }
     if (d) d->base_raw = base;
+    satfix::modifiers::Queries batch{};
+    if constexpr (SATFIX_WIN_EXE_TIMESTAMP==0x6B12A621u) {
+        if (batch_used && absent_queries(r,size,mods,batch)) *batch_used=true;
+    }
+    auto lookup=[&](int type,int64_t* dst) {
+        if (batch.absent(type)) { *dst=0; return true; }
+        return get_modifier(size,dst,mods,type)!=nullptr;
+    };
 
     int64_t v = 0;
-    if (get_modifier(size, &v, mods, r.type_add) == nullptr) {
+    if (!lookup(r.type_add, &v)) {
         if (d) d->stage = 4;
         return false;
     }
@@ -1509,7 +1528,7 @@ bool recompute_max_hp(const MaxHpRecipe& r, const void* design, const void* mods
     base = add_sat(base, v);
 
     int64_t add = 0;
-    if (get_modifier(size, &add, mods, r.type_mul) == nullptr) {
+    if (!lookup(r.type_mul, &add)) {
         if (d) d->stage = 4;
         return false;
     }
@@ -1519,14 +1538,14 @@ bool recompute_max_hp(const MaxHpRecipe& r, const void* design, const void* mods
     // 所以这里直接复用，不要自己重写查表（重写会漏掉它内部的 d2c080 相加项）。
     if (r.type_class_base != 0) {
         int64_t c = 0;
-        if (get_modifier(size, &c, mods, r.type_class_base) != nullptr) {
+        if (lookup(r.type_class_base, &c)) {
             if (d) d->cls_base = c;
             base = add_sat(base, c);
         }
     }
     if (r.type_class_mul != 0) {
         int64_t c = 0;
-        if (get_modifier(size, &c, mods, r.type_class_mul) != nullptr) {
+        if (lookup(r.type_class_mul, &c)) {
             if (d) d->cls_mul = c;
             add = add_sat(add, c);
         }
@@ -1561,10 +1580,7 @@ whk::TypedHook<FnMaxHp> g_hook_hull_max;
 long long* detour_max_hp(const char* name, int idx, whk::TypedHook<FnMaxHp>& hk,
                          const MaxHpRecipe& recipe, long long* ret, const void* design,
                          const void* mods, const void* fleet, const void* tooltip) {
-    g_calls.fetch_add(1, std::memory_order_relaxed);
-    g_fn_calls[idx].fetch_add(1, std::memory_order_relaxed);
-    note_first_call(idx);
-    game_thread_pump();
+    const uint64_t call_ticket = record_call(idx);
     long long* const r = hk.call(ret, design, mods, fleet, tooltip);
 
     const long long v = (r != nullptr) ? *r : 0;
@@ -1585,7 +1601,7 @@ long long* detour_max_hp(const char* name, int idx, whk::TypedHook<FnMaxHp>& hk,
     // 那个开关默认关闭，只在排查时短时打开。
     const bool want_diag = g_settings.diag_recompute_calls > 0;
     if (v > 0 && !want_diag) {
-        maybe_heartbeat(g_calls.load(std::memory_order_relaxed));
+        maybe_heartbeat(call_ticket);
         return r;
     }
 
@@ -1617,7 +1633,19 @@ long long* detour_max_hp(const char* name, int idx, whk::TypedHook<FnMaxHp>& hk,
 
     int64_t sat = 0;
     MaxHpDetail d;
-    const bool ok = g_settings.verify_max_hp && recompute_max_hp(recipe, design, mods, &sat, &d);
+    bool batched=false;
+    bool ok = g_settings.verify_max_hp && recompute_max_hp(recipe, design, mods, &sat, &d,
+        v==0 && !want_diag ? &batched : nullptr);
+    if (batched) {
+        static std::atomic_flag first=ATOMIC_FLAG_INIT;
+        if (!first.test(std::memory_order_relaxed) && !first.test_and_set())
+            logf("首次调用: modifier_batch");
+        if (!ok || (d.base_raw>0 && sat>0) ||
+            (recipe.add_carries_value && d.add_in==0 && d.factor>=kCollapseFactor)) {
+            sat=0;
+            ok=recompute_max_hp(recipe,design,mods,&sat,&d);
+        }
+    }
 
     // 诊断：把重算链的每一段打出来。「溢出没被抓到」时这是唯一能定位卡在哪一段的证据。
     //   ⚠️ 只看头 N 次调用是**没用**的：开局那批是数据库加载，design/mods 都是假指针
@@ -1746,7 +1774,7 @@ long long* detour_max_hp(const char* name, int idx, whk::TypedHook<FnMaxHp>& hk,
                 *r = kSaturateCap;
             }
 #endif
-            maybe_heartbeat(g_calls.load(std::memory_order_relaxed));
+            maybe_heartbeat(call_ticket);
             return r;
         }
         if (sat != v) {
@@ -1805,7 +1833,7 @@ long long* detour_max_hp(const char* name, int idx, whk::TypedHook<FnMaxHp>& hk,
         }
 #endif
     }
-    maybe_heartbeat(g_calls.load(std::memory_order_relaxed));
+    maybe_heartbeat(call_ticket);
     return r;
 }
 
@@ -1927,10 +1955,7 @@ constexpr bool kShipSizeWriteEnabled = true;
 whk::TypedHook<void (*)(void*)> g_hook_ship_size_max_hp;
 
 extern "C" void detour_ship_size_post_read_init(void* self) {
-    g_calls.fetch_add(1, std::memory_order_relaxed);
-    g_fn_calls[kIdxShipSizeMaxHp].fetch_add(1, std::memory_order_relaxed);
-    note_first_call(kIdxShipSizeMaxHp);
-    game_thread_pump();
+    record_call(kIdxShipSizeMaxHp);
 
     g_hook_ship_size_max_hp.call(self);
 
@@ -1969,7 +1994,7 @@ extern "C" void detour_ship_size_post_read_init(void* self) {
                     continue;
                 bool known = false;
                 for (size_t k = 0; k < sizeof(kKnownHull) / sizeof(kKnownHull[0]); ++k)
-                    if (known = (s == kKnownHull[k])) break;
+                    if (s == kKnownHull[k]) { known = true; break; }
                 if (known)
                     ho += _snprintf_s(hits + ho, sizeof hits - ho, _TRUNCATE, "%llx=%lld ",
                                       (unsigned long long)off, s);
@@ -2039,7 +2064,11 @@ whk::TypedHook<FnApplyMulFp15> g_hook_apply_mul_fp15;
 /// 我们只是在一个已经写好的槽上覆盖一个更合理的值，不改变调用约定、
 /// 不需要逆清 CModifier 的内部结构。
 void shadow_apply_mul(const char* name, int64_t v0, int64_t m_eff, int64_t v_game, bool is_fp15,
-                      long long* value) {
+                      [[maybe_unused]] long long* value) {
+    // Only skip the wide multiply when the observed result proves the identity.
+    if (v_game==0 && (v0==0 || m_eff==0)) return;
+    const int64_t one=is_fp15 ? (int64_t{1}<<stlfix::kFp15Shift) : cfx::kScale;
+    if (m_eff==one && v_game==v0) return;
     const int64_t sat = is_fp15 ? stlfix::mul_shift_sat(v0, m_eff, stlfix::kFp15Shift)
                                 : cfx::mul(v0, m_eff);
     if (v_game != sat) {
@@ -2060,10 +2089,7 @@ void shadow_apply_mul(const char* name, int64_t v0, int64_t m_eff, int64_t v_gam
 extern "C" long long* detour_apply_mul(long long* ret, long long* value, const void* modifier,
                            int modifier_type, bool stack_flag) {
     const int idx = kIdxApplyMul;
-    g_calls.fetch_add(1, std::memory_order_relaxed);
-    g_fn_calls[idx].fetch_add(1, std::memory_order_relaxed);
-    note_first_call(idx);
-    game_thread_pump();
+    const uint64_t call_ticket = record_call(idx);
 
     int64_t v0 = 0;
     const bool ok = whk::fast_read(&v0, value, sizeof v0);  // 热路径（463 万次）
@@ -2072,9 +2098,9 @@ extern "C" long long* detour_apply_mul(long long* ret, long long* value, const v
 
     if (ok && r != nullptr) {
         int64_t m_eff = 0, v_game = 0;
-        whk::fast_read(&m_eff, r, sizeof m_eff);
-        whk::fast_read(&v_game, value, sizeof v_game);
-        shadow_apply_mul("ApplyModifierMult(cfx)", v0, m_eff, v_game, false, value);
+        if (whk::fast_read(&m_eff, r, sizeof m_eff) &&
+            whk::fast_read(&v_game, value, sizeof v_game))
+            shadow_apply_mul("ApplyModifierMult(cfx)", v0, m_eff, v_game, false, value);
 
         // 统计每个 ModifierType 的调用次数（前 64 个类型），用来回答
         // 「护盾/装甲/船体那一族到底有没有流经这个出口」。
@@ -2085,17 +2111,14 @@ extern "C" long long* detour_apply_mul(long long* ret, long long* value, const v
             g_type_hits[modifier_type].fetch_add(1, std::memory_order_relaxed);
         }
     }
-    maybe_heartbeat(g_calls.load(std::memory_order_relaxed));
+    maybe_heartbeat(call_ticket);
     return r;
 }
 
 extern "C" long long* detour_apply_mul_fp15(long long* ret, long long* fp15_value, const void* modifier,
                                 int modifier_type, bool stack_flag) {
     const int idx = kIdxApplyMulFp15;
-    g_calls.fetch_add(1, std::memory_order_relaxed);
-    g_fn_calls[idx].fetch_add(1, std::memory_order_relaxed);
-    note_first_call(idx);
-    game_thread_pump();
+    const uint64_t call_ticket = record_call(idx);
 
     int64_t v0 = 0;
     const bool ok = whk::fast_read(&v0, fp15_value, sizeof v0);  // 热路径
@@ -2105,11 +2128,11 @@ extern "C" long long* detour_apply_mul_fp15(long long* ret, long long* fp15_valu
 
     if (ok && r != nullptr) {
         int64_t m_eff = 0, v_game = 0;
-        whk::fast_read(&m_eff, r, sizeof m_eff);
-        whk::fast_read(&v_game, fp15_value, sizeof v_game);
-        shadow_apply_mul("ApplyModifierMult(fp15)", v0, m_eff, v_game, true, fp15_value);
+        if (whk::fast_read(&m_eff, r, sizeof m_eff) &&
+            whk::fast_read(&v_game, fp15_value, sizeof v_game))
+            shadow_apply_mul("ApplyModifierMult(fp15)", v0, m_eff, v_game, true, fp15_value);
     }
-    maybe_heartbeat(g_calls.load(std::memory_order_relaxed));
+    maybe_heartbeat(call_ticket);
     return r;
 }
 
@@ -2376,6 +2399,9 @@ long long* satfix_stub_damage_per_day(long long*, const void*, const void*, cons
 void satfix_stub_ship_size_max_hp(void*);
 }
 
+#include "galaxy_runtime.inl"
+
+
 void install_hooks() {
     // ---- 打开日志（手册 9.1）----
     CreateDirectoryW((plugin_dir() + L"logs").c_str(), nullptr);
@@ -2407,6 +2433,7 @@ void install_hooks() {
     // ---- 配置 ----
     bool found = false;
     g_settings = read_settings(&found);
+    publish_settings(g_settings);
     logf("设置: %s", found ? "config\\satfix.ini" : "文件缺失，用内置默认值");
     if (!g_settings.enabled) {
         logf("enabled=false，不安装钩子。");
@@ -2431,12 +2458,23 @@ void install_hooks() {
 
     // ---- 解析辅助函数（变量系统 EXACT 的前提）----
     const int nh = resolve_helpers();
+    install_galaxy(2);
     logf("辅助函数: 签名校验通过 %d/%d（变量系统 EXACT %s）", nh, kHelperCount,
          nh == kHelperCount ? "可用" : "退化为只计数");
 
     // ---- 安装 ----
+    char probe_flag[4]{};
+    const bool probe=GetEnvironmentVariableA("SATFIX_WIN_FORCE",probe_flag,sizeof probe_flag)==1 && probe_flag[0]=='1';
     for (int i = 0; i < n; ++i) {
         const Target& t = *res[i].t;
+        // Pure call counting, no guard or write-back. Keep it for shadow/probe builds.
+        if constexpr (SATFIX_REPLACE) {
+            if (!probe && std::strcmp(t.key,"cfx_atan2")==0) {
+                ++g_skipped;
+                logf("跳过纯计数 cfx_atan2（回写构建，非探针）");
+                continue;
+            }
+        }
         bool ok = false;
         if (t.strategy == kDisabled) {
             logf("跳过 %s：地址与函数体已确证，但 ABI 未确认（活体探针实测读到常数），"
@@ -2504,7 +2542,7 @@ void install_hooks() {
         for (int i = 0; i < kUnresolvedCount; ++i) logf("    %s", kUnresolved[i]);
     }
 
-    // ---- 配置热重载：只看修改时间，真正重读放到主线程泵 ----
+    // ---- 配置热重载由文件监听线程发布 ----
     logf("就绪。设置改动会在游戏运行中被自动重读；日志上限 %d 行。", SATFIX_MAX_LOGS);
 
     // ---- 活体探针（仅 SATFIX_WIN_FORCE=1 时）----
@@ -2529,7 +2567,9 @@ DWORD WINAPI init_thread(LPVOID) {
         const FILETIME now = settings_mtime();
         if (CompareFileTime(&now, &last) != 0) {
             last = now;
-            g_reload_requested.store(true, std::memory_order_release);
+            bool found=false;
+            publish_settings(read_settings(&found));
+            logf("设置已重载（%s）", found ? "config\\satfix.ini" : "文件缺失，用内置默认值");
         }
     }
 }

@@ -38,6 +38,8 @@
 
 OPTION CASEMAP:NONE
 
+EXTERN detour_galaxy_build:PROC
+EXTERN detour_galaxy_row:PROC
 EXTERN detour_get_rounded:PROC
 EXTERN detour_to_fp15:PROC
 EXTERN detour_apply_mul:PROC
@@ -58,7 +60,7 @@ EXTERN detour_mpe7:PROC
 EXTERN detour_damage_per_day:PROC
 EXTERN detour_ship_size_post_read_init:PROC
 
-STUB MACRO sym, body
+STUB MACRO sym, body, passCaller:=<0>
     ALIGN 16
 sym PROC
     push    rbp
@@ -80,6 +82,9 @@ sym PROC
     mov     qword ptr [rsp+20h], rax
     mov     rax, qword ptr [rbp+38h]
     mov     qword ptr [rsp+28h], rax
+    IF passCaller
+        mov r8, qword ptr [rbp+8] ; original return address, only for Notify(queue,mode)
+    ENDIF
     call    body
     mov     qword ptr [rsp+90h], rax
     movaps  xmm0, xmmword ptr [rsp+030h]
@@ -103,6 +108,8 @@ ENDM
 
 _TEXT SEGMENT
 
+STUB satfix_stub_galaxy_build,       detour_galaxy_build
+STUB satfix_stub_galaxy_row,         detour_galaxy_row
 STUB satfix_stub_get_rounded,        detour_get_rounded
 STUB satfix_stub_to_fp15,            detour_to_fp15
 STUB satfix_stub_apply_mul,          detour_apply_mul
